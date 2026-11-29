@@ -36,6 +36,8 @@ session id, a `.jsonl` path, a pasted `ID: …` row, or a "📡 <model> · <xx>"
 before or after the subcommand. An `unknown argument` error means an **old installed copy**
 (≤ 0.8.5, subcommand only first): put the subcommand first, e.g.
 `interrupted tail <id> --project <path>`, and do not go looking for another binary.
+Headless (`sdk-cli`) transcripts are skipped by `list`/`recommended` and by the
+SessionStart notice; pass `--include-headless` to include them (user decision 2026-11-29).
 
 ## When this fires
 

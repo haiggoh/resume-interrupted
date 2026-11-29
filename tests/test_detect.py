@@ -217,6 +217,35 @@ check("are we back yet?" in out, "probe prompt shown (transparency)")
 check("[probe]" in out and "[work" in out, "labels work vs probe")
 check("wt" in out, "--list shows a work-turn count (Pass A item 3)")
 
+print("== headless (sdk-cli) transcripts skipped by default (user decision 2026-11-29) ==")
+def with_ep(recs, ep):
+    r0 = dict(recs[0])
+    r0["entrypoint"] = ep
+    return [r0] + list(recs[1:])
+
+CLIWORK = [U("cli work"), A("starting"), A(BUDGET), LP("cli work")]
+SDKWORK = [U("sdk work"), A("starting"), A(BUDGET), LP("sdk work")]
+OLDWORK = [U("old work"), A("starting"), A(BUDGET), LP("old work")]  # no entrypoint field
+d = proj_with([("cli.jsonl", with_ep(CLIWORK, "cli"), 1000),
+               ("sdk.jsonl", with_ep(SDKWORK, "sdk-cli"), 2000),
+               ("old.jsonl", OLDWORK, 3000)])
+out = run(["--list", "--dir", d])
+check("cli work" in out and "old work" in out, "default list shows the cli and the no-entrypoint transcript")
+check("sdk work" not in out, "default list skips the sdk-cli transcript")
+out = run(["--list", "--dir", d, "--include-headless"])
+check("sdk work" in out and "cli work" in out and "old work" in out, "--include-headless shows all three")
+doc = json.loads(run(["--list", "--dir", d, "--json"]))
+check(doc["total"] == 2, "--json default total is 2 (sdk-cli excluded)")
+doc = json.loads(run(["--list", "--dir", d, "--json", "--include-headless"]))
+check(doc["total"] == 3, "--json --include-headless total is 3")
+d2 = proj_with([("sdk.jsonl", with_ep(SDKWORK, "sdk-cli"), 1000)])
+out = run([], stdin=json.dumps({"transcript_path": os.path.join(d2, "NEW.jsonl"), "session_id": "NEW", "source": "startup"}))
+check(out.strip() == "", "SessionStart notice uses the default: headless-only project stays silent")
+d3 = proj_with([("cli.jsonl", with_ep(CLIWORK, "cli"), 1000)])
+out = run([], stdin=json.dumps({"transcript_path": os.path.join(d3, "NEW.jsonl"), "session_id": "NEW", "source": "startup"}))
+check("cli work" in out, "SessionStart notice still fires for an interactive (cli) session")
+check("--include-headless" in run(["--help"]), "--help documents --include-headless")
+
 print("== never blocks: garbage stdin exits cleanly, no output ==")
 out = run([], stdin="not json")
 check(out.strip() == "", "garbage stdin -> no output")

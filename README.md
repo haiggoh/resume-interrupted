@@ -18,7 +18,9 @@ cracks. This plugin recovers it from the transcript.
   whenever you say "continue" / "pick up where we left off".
 - **Browse mode:** run `interrupted` (or ask Claude to "list interrupted sessions") to see
   *every* unresumed session — most recent first, recommendation marked — so you can jump
-  back into any of them, not just the last. `interrupted --all-projects` scans every
+  back into any of them, not just the last. Headless (`sdk-cli`) transcripts are skipped
+  unless `--include-headless` is passed (user decision 2026-11-29); the SessionStart
+  notice always uses the default. `interrupted --all-projects` scans every
   project folder (sessions launched from project or worktree checkouts are invisible to
   the plain list from a home launch), labelling each row with its project and window title;
   the scan is bounded to the last 14 days of writes
@@ -149,6 +151,7 @@ Options:
 | `--max-chars N` | End a page before it exceeds `N` characters (default 26000). Because titles and queued notes vary in length, a character budget uses the available space better than a fixed item count. `0` disables it. |
 | `--all` | No item and no character limit — for an ordinary terminal or a redirection. |
 | `--json` | Complete machine-readable output. **Never paginated**, so it stays a stable contract. |
+| `--include-headless` | Also list headless (`sdk-cli`) transcripts. They are skipped by default in `list`/`recommended` and in the SessionStart notice — headless runs are probes, not work. |
 
 Three guarantees worth knowing, because each is enforced by a test:
 
