@@ -10,7 +10,9 @@ Two modes:
 
   (CLI, any arguments)          The public `interrupted` command (bin/interrupted).
       `list` / `--list` prints ALL interrupted sessions in the project (most recent
-      first), probes included, with the most likely resume candidate marked, for the
+      first), probes included, headless (sdk-cli) transcripts excepted — those are
+      skipped by default and shown with --include-headless (user decision 2026-11-29),
+      with the most likely resume candidate marked, for the
       on-demand "show me everything I haven't picked back up" flow. `recommended`
       prints just the one pick. --project does Claude Code's transcript-directory
       encoding for you; --dir takes an already-encoded directory. --limit/--page/
@@ -550,6 +552,22 @@ def _between_turns_death(recs):
     return False
 
 
+def _entrypoint(recs):
+    """The session's entrypoint ('cli', 'sdk-cli', ...) from the first record carrying the
+    field. '' when no record has it — old transcripts predate the field and stay listable."""
+    for o in recs:
+        if isinstance(o, dict) and o.get("entrypoint"):
+            return str(o["entrypoint"])
+    return ""
+
+
+def _headless(info):
+    """True for a headless (sdk-cli) transcript. The interrupted list and the SessionStart
+    notice skip these by default (user decision 2026-11-29); the CLI's --include-headless
+    opts back in. Transcripts with no entrypoint field are never headless."""
+    return info.get("entrypoint") == "sdk-cli"
+
+
 def classify(path):
     """Return dict: interrupted, has_work, dangling, reason ('limit-kill'|'connection-drop'|'api-error'|'stalled'|'mid-tool'|'between-turns'|''),
     work_count (int: genuine assistant work turns), is_downtime_note (bool: the surfaced
@@ -559,7 +577,8 @@ def classify(path):
     recs = _records(path)
     if not recs:
         return {"interrupted": False, "has_work": False, "dangling": "", "reason": "",
-                "work_count": 0, "is_downtime_note": False}
+                "work_count": 0, "is_downtime_note": False, "entrypoint": ""}
+    ep = _entrypoint(recs)
     last_prompt = ""
     last_human_idx = -1              # last GENUINE (non-stub) human turn
     last_assistant_is_error = False
@@ -601,7 +620,8 @@ def classify(path):
 
     def _res(interrupted, dangling, reason):
         return {"interrupted": interrupted, "has_work": has_work, "dangling": dangling,
-                "reason": reason, "work_count": work, "is_downtime_note": is_downtime_note}
+                "reason": reason, "work_count": work, "is_downtime_note": is_downtime_note,
+                "entrypoint": ep}
 
     if last_assistant_is_error:
         # The KIND of error death, not an assumed quota kill. Before this, every api-error
@@ -768,6 +788,8 @@ def _recommended(proj, current_sid):
     (None, None)."""
     for f in _prior_files(proj, current_sid):
         info = classify(f)
+        if _headless(info):
+            continue  # SessionStart notice uses the default: headless transcripts stay out
         if session_live(_sid_of(f)) and not _terminal_kill(info):
             continue
         if not info["has_work"]:
@@ -835,7 +857,10 @@ def _orphaned_queued_notes(proj, current_sid):
     # Find the newest substantive session and confirm it's the clean one that suppressed.
     top_idx = None
     for i, f in enumerate(files):
-        if classify(f)["has_work"]:
+        info = classify(f)
+        if _headless(info):
+            continue  # headless transcripts are not notice material (default skip)
+        if info["has_work"]:
             top_idx = i
             break
     if top_idx is None:
@@ -847,6 +872,8 @@ def _orphaned_queued_notes(proj, current_sid):
     out = []
     for f in files[:top_idx]:  # newer than the clean top, newest-first
         info = classify(f)
+        if _headless(info):
+            continue  # headless transcripts are not notice material (default skip)
         if session_live(_sid_of(f)) and not _terminal_kill(info):
             continue  # a live probe session is not a dead-end retry; its notes may still land
             # (a probe whose transcript ended in a terminal API error IS dead — kill wins)
@@ -1140,6 +1167,10 @@ Options:
   --records N      tail: how many trailing conversational records to show (default %d).
   --chars N        tail: clip each record's text to N characters (default %d).
   --no-audit       tail: skip the audit-loose-ends digest even when it is installed.
+  --include-headless
+                   list/recommended: also show headless (sdk-cli) transcripts. They are
+                   skipped by default (user decision 2026-11-29) — headless runs are
+                   probes, not work; the SessionStart notice always uses the default.
   --project PATH   read the project whose working directory is PATH, instead of
                    the current directory. The transcript-directory encoding is
                    done for you, so pass a real path such as "$HOME".
@@ -1205,7 +1236,7 @@ def _parse_cli(argv):
             "max_chars": CLI_MAX_CHARS_DEFAULT, "json": False, "all": False,
             "all_projects": False,
             "target": None, "records": TAIL_RECORDS_DEFAULT, "chars": TAIL_CHARS_DEFAULT,
-            "no_audit": False}
+            "no_audit": False, "include_headless": False}
     # The subcommand may sit anywhere, not only first: `interrupted --project P tail ID`
     # failed with "unknown argument tail" (2026-11-18) because the skill teaches options
     # first. A valued option consumes its value below, so `--project tail` is never misread.
@@ -1232,6 +1263,8 @@ def _parse_cli(argv):
             opts[key] = v
         elif a == "--no-audit":
             opts["no_audit"] = True
+        elif a == "--include-headless":
+            opts["include_headless"] = True
         elif a in subcommands and opts["cmd"] is None:
             opts["cmd"] = a
         elif opts["cmd"] == "tail" and not a.startswith("-") and opts["target"] is None:
@@ -1267,7 +1300,7 @@ def _resolve_project_dir(opts):
     return _project_dir_from_cwd()
 
 
-def _collect_rows(proj, all_projects=False, mtime_floor=None):
+def _collect_rows(proj, all_projects=False, mtime_floor=None, include_headless=False):
     """All interrupted sessions newest-first, plus the recommended one.
 
     The recommendation is derived from the COMPLETE set, never from a page, so
@@ -1286,6 +1319,8 @@ def _collect_rows(proj, all_projects=False, mtime_floor=None):
             if mtime_floor and os.path.getmtime(f) < mtime_floor:
                 continue  # outside the recency window — not a recovery target
             info = classify(f)
+            if not include_headless and _headless(info):
+                continue  # headless (sdk-cli) skipped unless --include-headless (2026-11-29)
             if session_live(_sid_of(f)) and not _terminal_kill(info):
                 continue  # a LIVE session is not an interrupted one — unless its transcript
                 # ended in a terminal API error, which proves the session dead (kill wins)
@@ -1704,7 +1739,8 @@ def _cli(argv):
         except _CliError as e:
             sys.stderr.write("interrupted: %s\n" % e)
             return 2
-        rows, rec_path = _collect_rows(None, all_projects=True, mtime_floor=mtime_floor)
+        rows, rec_path = _collect_rows(None, all_projects=True, mtime_floor=mtime_floor,
+                                       include_headless=opts["include_headless"])
         proj = root
     else:
         proj = _resolve_project_dir(opts) if (opts.get("project") or opts.get("dir")) else auto_proj
@@ -1720,7 +1756,7 @@ def _cli(argv):
                 print("mode: %s" % mode_label)
                 print("No project transcript directory found (%s)." % proj)
             return 0
-        rows, rec_path = _collect_rows(proj)
+        rows, rec_path = _collect_rows(proj, include_headless=opts["include_headless"])
 
     if opts["cmd"] == "recommended":
         rec = [(f, i) for f, i in rows if f == rec_path]
@@ -1871,7 +1907,7 @@ def _run_auto():
                 printed = True
             return
         others = sum(1 for f in _prior_files(proj, sid)
-                     if f != path and classify(f)["interrupted"])
+                     if f != path and (lambda i: i["interrupted"] and not _headless(i))(classify(f)))
         _emit_auto(path, info, others)
         printed = True
     finally:
