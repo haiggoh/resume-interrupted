@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.8.7] — 2026-11-29
+
+### Changed — headless transcripts no longer flood the interrupted list
+
+- `list`, `recommended`, the orphaned-queued-notes check and the SessionStart notice now skip
+  headless transcripts — those whose records carry `"entrypoint":"sdk-cli"` (a `claude -p` run,
+  e.g. a free-lane background worker or a probe). They are not interrupted work, and 67 of the
+  last 396 transcripts on one machine were of this kind (user decision 2026-11-29).
+- `--include-headless` shows them again. Transcripts with no `entrypoint` field (older files)
+  stay listed, and `tail <id>` is explicit, so it is never filtered.
+
 ## [0.8.6] — 2026-11-19
 
 ### Fixed — targeted resume: `tail` argument order, cross-project lookup, skill arguments
