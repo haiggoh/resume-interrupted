@@ -1441,5 +1441,40 @@ check(0 < tgt < skill_md.find("## How to recognize"),
       "the targeted-invocation section comes before the detection/listing material")
 check("$ARGUMENTS" in skill_md, "SKILL.md reads the invocation arguments")
 
+print("\n== v0.8.8: a named window title resolves via custom-title records, then its FORKS (obs 171) ==")
+skill_md = open(os.path.join(HERE, "..", "skills", "resume-interrupted", "SKILL.md")).read()
+
+
+def _sec(md, heading):
+    i = md.find(heading)
+    if i < 0:
+        return ""
+    j = md.find("\n## ", i + len(heading))
+    return md[i:] if j < 0 else md[i:j]
+
+
+# Both places the window-title lookup is taught: the targeted-invocation rule and the
+# "found by content" section that implements it.
+lookup = _sec(skill_md, "## Targeted invocation") + \
+         _sec(skill_md, "## Before starting a task that has recorded history")
+low = lookup.lower()
+check("custom-title" in low,
+      "the lookup names the record that carries the title: custom-title")
+check("u00b7" in low,
+      "the title is JSON-escaped (· for ·) — a text grep for the literal character misses it")
+check("decod" in low or "json" in low,
+      "the record is decoded (or parsed as JSON), never text-grepped")
+check("exact match" in low and "prefix match" in low
+      and low.find("exact match") < low.find("prefix match"),
+      "an exact title match comes BEFORE a prefix match")
+check("uuid" in low and "shar" in low,
+      "resumed FORKS are mapped by transcripts sharing message uuids")
+check("subagents" in low,
+      "forks sharing uuids are distinguished from the session's own subagents/ directory")
+check("unique tail" in low,
+      "only the named copy's UNIQUE TAIL is acted on, not the fork's whole history")
+check("live" in low or "liveness" in low,
+      "fork liveness is checked before acting on either copy")
+
 print("\n%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)

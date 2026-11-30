@@ -64,10 +64,20 @@ files (`~/.claude/projects/*/*.jsonl`), then read the forks under the session's
 
 A session the user names by its window title ("📡 <model> · <2 chars>") is found by
 content, never by the title: that suffix is a random per-launch disambiguator, not a
-session-id prefix (grepping for it as a filename finds weeks-old false hits). Scan
-transcript HEADS instead — each session's own records embed the 📡 window name and the
-`Actual model:` banner its launcher hook wrote, which survives even after the registry
-record is cleaned up on exit.
+session-id prefix (grepping for it as a filename finds weeks-old false hits). The name
+lives in **`custom-title` records** inside the transcript JSONL, JSON-escaped — the
+separator may be written `·` (literal) or `\u00b7` (escaped), depending on which
+writer emitted the record — so **decode the record** (parse the JSON, or read the
+`<sid>/custom-title.json` sidecar) and never text-grep for the title: a grep for one form
+misses the other. Match an **exact match** on the decoded name before falling back to a
+**prefix match**. Then map its **resumed FORKS** before acting: other transcripts in the
+same project folder that **share message uuids** with the named one — new session ids
+whose files copy the original history. Forks sharing uuids are NOT the session's
+`subagents/` directory (those are the same session's own child agents). Report the fork
+point and the **unique tail** on each side, check each fork's **liveness** (a live fork
+is not a resume candidate — never double-drive it), and act only on the named copy's
+unique tail.
+
 
 ## How to recognize an interrupted session
 
