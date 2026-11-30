@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.8.8] — 2026-11-30
+
+### Changed — finding a session by its window title (skill guidance)
+
+- The `📡 <model> · <xx>` name lives in `custom-title` records inside the transcript (or the session's
+  `custom-title.json` sidecar), JSON-escaped: the separator may be written literally or as `·`. The skill now
+  says to decode the record before matching — a text grep for one spelling finds nothing — and to prefer an exact
+  match over a prefix match.
+- A name with a collision suffix is often a RESUMED FORK: a new session id whose transcript copies the original's
+  history and shares its message uuids (distinct from the session's own `subagents/`). Map the forks first and act
+  only on the named copy's unique tail; the work usually continued in the fork (task-observer observation 171).
+
 ## [0.8.7] — 2026-11-29
 
 ### Changed — headless transcripts no longer flood the interrupted list
