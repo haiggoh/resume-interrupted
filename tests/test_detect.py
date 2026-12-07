@@ -1505,6 +1505,8 @@ print("\n== Task 10: picked-up detection (resumed / marked / continued / takeove
 _T10_XDG = os.environ.get("XDG_STATE_HOME")
 _T10_STATE = os.environ.get("RESUME_INTERRUPTED_STATE_DIR")
 _T10_FA = os.environ.get("FA_TAKEOVER_DIR")
+_T10_RESET_H = os.environ.get("RESUME_INTERRUPTED_RESET_UTC_HOUR")
+_T10_RESET_P = os.environ.get("RESUME_INTERRUPTED_RESET_PROPAGATION_MIN")
 os.environ["XDG_STATE_HOME"] = tempfile.mkdtemp()
 os.environ["RESUME_INTERRUPTED_SESSIONS_DIR"] = REG
 clear_reg()
@@ -1628,6 +1630,9 @@ check("marked-8888" not in sids and "cont-9999" in sids,
       "test_marked_but_picker_interrupted_offers_picker_continuing: old suppressed, picker kept")
 check("continuing" in launch(["list", "--dir", d])[0] and "Old work item" in launch(["list", "--dir", d])[0],
       "test_marked_but_picker_interrupted_offers_picker_continuing: picker row labelled 'continuing <old title>'")
+out, _, _ = launch(["recommended", "--dir", d])
+check("ping?" in out and "continuing" in out,
+      "test_marked_but_picker_interrupted_offers_picker_continuing: `recommended` picks the picker-upper")
 
 # --- test_forked_continuation_detected_by_uuid -------------------------------------------
 clear_reg()
@@ -1688,6 +1693,11 @@ finally:
     detect.__dict__["_ps_start_matches"] = _real_ps
 
 # --- test_limit_kill_same_key_pre_reset_never_suggests_resume -------------------------------
+# Deterministic pre-reset (M5 finding): a kill 1h ago is only pre-reset while no 00:10 UTC
+# boundary has crossed since — a run between 00:10 and 01:10 UTC would flip `stale` and the
+# takeback assertions would flake. Push the boundary ~5h into the future instead.
+os.environ["RESUME_INTERRUPTED_RESET_UTC_HOUR"] = str((time.gmtime().tm_hour + 5) % 24)
+os.environ["RESUME_INTERRUPTED_RESET_PROPAGATION_MIN"] = "59"
 clear_reg()
 _t10_journal("rootL-1717", [{"kind": "wall", "sid": "lin-1818", "ts": _isots(_T10_KILL_TS),
                              "key_hint": "HzPw", "line": "Budget has been exceeded"},
@@ -1730,13 +1740,109 @@ check("lineage" in banner.lower() and "src-2121"[:8] in banner,
       "test_successor_notice_names_lineage: a dead successor's notice names its lineage")
 check("src-2121"[:8] in ctx, "test_successor_notice_names_lineage: the lineage reaches additionalContext too")
 
+# --- M5 review hardening (findings triaged 2026-12-07; each binds via its mutation) ---------
+print("\n== Task 10 M5: hardening from the QC dispatch ==")
+
+# (M5-1a) idle_since must DISCRIMINATE — the RED proof for the reviewer's mutation
+# (idle_since -> `return True`): a resumed session whose transcript carries assistant
+# work timestamped AFTER its new process started is NOT idle. Bound at the FUNCTION
+# level, which is the only level where idle_since decides (see M5-1b).
+# (M5-1b) surface pin, honestly labelled: with a double kill the detector's kill time is
+# the LATEST kill (kill+3600), which postdates the resume — so the resumed_after_kill
+# gate (not idle_since) excludes a resumed session that produced a reply and was walled
+# again from resumed_idle. That is the required behaviour ("shown until the session
+# produces a reply"), pinned here under its true mechanism.
+clear_reg()
+d = proj_with([("sidworked-2424.jsonl",
+                KILL_TS + [dict(A("back to work"), uuid="u-new-9",
+                                timestamp=_isots(_T10_KILL_TS + 1800)),
+                           dict(AS_(KILL429, 429), uuid="u-new-10",
+                                timestamp=_isots(_T10_KILL_TS + 3600))],
+                int(_T10_KILL_TS))])
+_real_ps = detect._ps_start_matches
+try:
+    detect.__dict__["_ps_start_matches"] = lambda pid, ms: True   # in-process acceleration only
+    _t10_reg("sidworked-2424", int((_T10_KILL_TS + 60) * 1000))   # resumed 59 min ago
+    wpath = os.path.join(d, "sidworked-2424.jsonl")
+    check(detect.idle_since(wpath, (_T10_KILL_TS + 60) * 1000) is False,
+          "M5: a resumed session with assistant work after the resume is NOT idle")
+    check(detect._resumed_idle_sessions(d) == [],
+          "M5: a resumed session that replied and was walled again is not side-noted "
+          "(excluded by the latest-kill gate, as required)")
+finally:
+    detect.__dict__["_ps_start_matches"] = _real_ps
+
+# (M5-2) the marked route is suppressed in the HOOK notice too, not only in the CLI list.
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+d = proj_with([("markedonly-2525.jsonl", KILL_TS, int(_T10_KILL_TS))])
+out, _, rc = launch(["mark-picked-up", "markedonly-2525", "--by", "someone-else"])
+check(rc == 0, "M5: mark written for the hook-suppression check")
+out = run([], stdin=json.dumps({"transcript_path": os.path.join(d, "NEW.jsonl"),
+                                "session_id": "NEW", "source": "startup"}))
+check(out.strip() == "",
+      "M5: a marked session is suppressed in the HOOK notice too (no resume banner fires)")
+
+# (M5-3) picked_up_by checks its four sources in the DECLARED order:
+# resumed > marked > continued > takeover. Fixtures with TWO simultaneous signals.
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+_t10_journal("rootP-2626", [{"kind": "wall", "sid": "both-2727", "ts": _isots(_T10_KILL_TS)},
+                            {"kind": "launch", "tk": "tk9", "successor": "succ-2828",
+                             "route": "terminal"}])
+d = proj_with([("both-2727.jsonl", KILL_TS, int(_T10_KILL_TS))])
+out, _, rc = launch(["mark-picked-up", "both-2727", "--by", "picker-2929"])
+check(rc == 0 and detect.picked_up_by(os.path.join(d, "both-2727.jsonl"), d, REG)
+      == ("picker-2929", "marked"),
+      "M5: the marks file outranks the journal (marks before takeover in the declared order)")
+clear_reg()
+os.environ["FA_TAKEOVER_DIR"] = os.environ["FA_TAKEOVER_DIR"]  # journal still present
+d = proj_with([("both-3030.jsonl", KILL_TS, int(_T10_KILL_TS))])
+_t10_reg("both-3030", _T10_NOW_MS)
+out, _, rc = launch(["mark-picked-up", "both-3030", "--by", "picker-3131"])
+_t10_journal("rootP-2626", [{"kind": "wall", "sid": "both-3030", "ts": _isots(_T10_KILL_TS)},
+                            {"kind": "launch", "tk": "tk9", "successor": "succ-2828",
+                             "route": "terminal"}])
+check(detect.picked_up_by(os.path.join(d, "both-3030.jsonl"), d, REG) == ("both-3030", "resumed"),
+      "M5: a live resume outranks the marks file (resumed first in the declared order)")
+
+# (M5-4) fail-open on corrupt state: a corrupt marks file and a garbage journal line
+# must never crash a surface — fail open per the hook contract.
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+with open(os.path.join(os.environ["RESUME_INTERRUPTED_STATE_DIR"], "picked-up.json"), "w") as fh:
+    fh.write("{corrupt json")
+d = proj_with([("bare2-3232.jsonl", KILL_TS, int(_T10_KILL_TS))])
+out, err, rc = launch(["list", "--dir", d])
+check(rc == 0 and "RECOMMENDED" in out,
+      "M5: a corrupt marks file fails open (the session is still offered, no crash)")
+jd = _t10_journal("rootG-3333", [])
+with open(os.path.join(jd, "rootG-3333.jsonl"), "a") as fh:
+    fh.write("{garbage line\n")
+    fh.write(json.dumps({"kind": "wall", "sid": "gj-3434", "ts": _isots(_T10_KILL_TS)}) + "\n")
+    fh.write(json.dumps({"kind": "launch", "tk": "t", "successor": "gs-3535", "route": "t"}) + "\n")
+d = proj_with([("gj-3434.jsonl", KILL_TS, int(_T10_KILL_TS))])
+check(detect.picked_up_by(os.path.join(d, "gj-3434.jsonl"), d, REG) == ("gs-3535", "takeover"),
+      "M5: a garbage journal line is skipped; valid events still bind (never blocks)")
+
+# (M5-5) a dead pid is never a resume, whatever its startedAt says.
+clear_reg()
+reg_entry("t10-deadpid.json", {"pid": 999999, "sessionId": "sidresumed-1111",
+                               "startedAt": _T10_NOW_MS})
+check(detect.resumed_after_kill("sidresumed-1111", _T10_KILL_DT, REG) is False,
+      "M5: a dead pid with startedAt after the kill is still not a resume")
+
+# (M5-6) usage errors: mark-picked-up without --by is a loud usage error, exit 2.
+out, err, rc = launch(["mark-picked-up", "some-sid"])
+check(rc == 2 and "--by" in err,
+      "M5: mark-picked-up without --by is a loud usage error, exit 2")
+
 # --- --help pins the new surface ------------------------------------------------------------
 check("mark-picked-up" in launch(["--help"])[0], "--help documents mark-picked-up")
 
 # --- Task 10 env cleanup ----------------------------------------------------------------------
 clear_reg()
 for k, v in (("XDG_STATE_HOME", _T10_XDG), ("RESUME_INTERRUPTED_STATE_DIR", _T10_STATE),
-             ("FA_TAKEOVER_DIR", _T10_FA)):
+             ("FA_TAKEOVER_DIR", _T10_FA),
+             ("RESUME_INTERRUPTED_RESET_UTC_HOUR", _T10_RESET_H),
+             ("RESUME_INTERRUPTED_RESET_PROPAGATION_MIN", _T10_RESET_P)):
     if v is None:
         os.environ.pop(k, None)
     else:
