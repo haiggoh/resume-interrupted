@@ -19,6 +19,12 @@ spec.loader.exec_module(detect)
 passed = 0
 failed = 0
 
+# Task 10 (v0.9.0) isolation: the detector now reads the free-agents lineage journals and
+# the picked-up marks state. Tests never touch the LIVE roots (plan Do-not 3): default
+# both to tmp dirs unless a section sets its own.
+os.environ.setdefault("FA_TAKEOVER_DIR", tempfile.mkdtemp())
+os.environ.setdefault("RESUME_INTERRUPTED_STATE_DIR", tempfile.mkdtemp())
+
 
 def check(cond, label):
     global passed, failed
@@ -1316,21 +1322,34 @@ print("\n== v0.8.4: a terminal API-error kill outranks a live registry pid ==")
 os.environ["RESUME_INTERRUPTED_SESSIONS_DIR"] = REG
 KILL = [U("do it"), A("working"), AS_(KILL429, 429), LP("do it")]
 STALL = [U("do it"), A("working"), U("ping?"), LP("ping?")]
-d = proj_with([("killed.jsonl", KILL, NOW - HOUR)])
-reg_entry("k.json", {"pid": MY_PID, "sessionId": "killed", "startedAt": time.time() * 1000})
-out, _, _ = launch(["list", "--dir", d])
-check("limit-kill" in out and "RECOMMENDED" in out,
-      "terminal limit-kill with a LIVE registry pid is still listed and recommended")
-out, _, _ = launch(["recommended", "--dir", d])
-check("limit-kill" in out and "do it" in out,
-      "`recommended` returns the killed session despite the live pid")
-out, _, _ = launch(["tail", "killed", "--dir", d, "--no-audit"])
-check("do not double-drive" not in out and "terminal API error" in out,
-      "tail does not call a killed session LIVE; it notes registry-alive + terminal error")
-out, _, _ = launch(["tail", "killed", "--dir", d, "--no-audit", "--json"])
-j = json.loads(out)
-check(j["live"] is False and j["registry_live"] is True,
-      "tail --json: live=false but registry_live=true on a killed session")
+# A TRUE lingering corpse (the measured 0.8.4 case, pids 9233/6594): a registry pid that
+# is alive, whose start REALLY matches (a live helper process — no monkeypatch, the checks
+# run in subprocesses), and that started BEFORE the kill. A start AFTER the kill is a
+# manual RESUME under v0.9.0 — covered by the Task 10 section at the end of this file.
+_helper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+time.sleep(0.3)                                   # let it exec so ps reports a real start
+_corpse_start_ms = int((time.time() - 0.3) * 1000)
+_corpse_kill = _corpse_start_ms / 1000 + 2.0      # killed just after that process started
+_corpse_iso = _dt.datetime.fromtimestamp(_corpse_kill, UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+KILL_CORPSE = [dict(r, timestamp=_corpse_iso) for r in KILL]
+d = proj_with([("killed.jsonl", KILL_CORPSE, int(_corpse_kill))])
+reg_entry("k.json", {"pid": _helper.pid, "sessionId": "killed", "startedAt": _corpse_start_ms})
+try:
+    out, _, _ = launch(["list", "--dir", d])
+    check("limit-kill" in out and "RECOMMENDED" in out,
+          "terminal limit-kill with a LIVE registry pid is still listed and recommended")
+    out, _, _ = launch(["recommended", "--dir", d])
+    check("limit-kill" in out and "do it" in out,
+          "`recommended` returns the killed session despite the live pid")
+    out, _, _ = launch(["tail", "killed", "--dir", d, "--no-audit"])
+    check("do not double-drive" not in out and "terminal API error" in out,
+          "tail does not call a killed session LIVE; it notes registry-alive + terminal error")
+    out, _, _ = launch(["tail", "killed", "--dir", d, "--no-audit", "--json"])
+    j = json.loads(out)
+    check(j["live"] is False and j["registry_live"] is True,
+          "tail --json: live=false but registry_live=true on a killed session")
+finally:
+    _helper.terminate()
 # Guard: an ambiguous tail + live pid is STILL excluded — the registry yields only to an (E) death.
 d2 = proj_with([("stalled.jsonl", STALL, NOW - HOUR)])
 reg_entry("s.json", {"pid": MY_PID, "sessionId": "stalled", "startedAt": time.time() * 1000})
@@ -1475,6 +1494,253 @@ check("unique tail" in low,
       "only the named copy's UNIQUE TAIL is acted on, not the fork's whole history")
 check("live" in low or "liveness" in low,
       "fork liveness is checked before acting on either copy")
+
+# ==============================================================================
+# Task 10 (v0.9.0) — never offer a session already picked up; resumed-idle side note
+# All state is tmp-isolated: RESUME_INTERRUPTED_STATE_DIR, FA_TAKEOVER_DIR,
+# XDG_STATE_HOME; the registry dir REG is already the env override.
+# ==============================================================================
+print("\n== Task 10: picked-up detection (resumed / marked / continued / takeover) ==")
+
+_T10_XDG = os.environ.get("XDG_STATE_HOME")
+_T10_STATE = os.environ.get("RESUME_INTERRUPTED_STATE_DIR")
+_T10_FA = os.environ.get("FA_TAKEOVER_DIR")
+os.environ["XDG_STATE_HOME"] = tempfile.mkdtemp()
+os.environ["RESUME_INTERRUPTED_SESSIONS_DIR"] = REG
+clear_reg()
+
+_T10_KILL_TS = time.time() - 3600            # killed 1h ago (NOW-anchored: ps-match safe)
+_T10_KILL_DT = _dt.datetime.fromtimestamp(_T10_KILL_TS, UTC)
+_T10_KILL_MS = int(_T10_KILL_TS * 1000)
+_T10_NOW_MS = int(time.time() * 1000)
+
+
+def _isots(t):
+    return _dt.datetime.fromtimestamp(t, UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+KILL_TS = [dict(U("do it"), timestamp=_isots(_T10_KILL_TS - 120), uuid="u-old-1"),
+           dict(A("working"), timestamp=_isots(_T10_KILL_TS - 60), uuid="u-old-2"),
+           dict(AS_(KILL429, 429), timestamp=_isots(_T10_KILL_TS), uuid="u-old-3"),
+           dict(LP("do it"), timestamp=_isots(_T10_KILL_TS))]
+
+
+def _t10_reg(sid, started_ms):
+    reg_entry("t10-%s.json" % sid, {"pid": MY_PID, "sessionId": sid, "startedAt": started_ms})
+
+
+def _t10_journal(root_sid, events):
+    jd = tempfile.mkdtemp()
+    os.environ["FA_TAKEOVER_DIR"] = jd
+    with open(os.path.join(jd, root_sid + ".jsonl"), "w") as fh:
+        for ev in events:
+            fh.write(json.dumps(ev) + "\n")
+    return jd
+
+
+# --- test_resumed_after_kill_not_a_candidate -------------------------------------------
+d = proj_with([("sidresumed-1111.jsonl", KILL_TS, int(_T10_KILL_TS))])
+_t10_reg("sidresumed-1111", _T10_NOW_MS)     # live process, started AFTER the kill
+check(detect.resumed_after_kill("sidresumed-1111", _T10_KILL_DT, REG) is True,
+      "test_resumed_after_kill_not_a_candidate: live entry with startedAt after the kill -> resumed")
+_real_ps = detect._ps_start_matches
+try:
+    detect.__dict__["_ps_start_matches"] = lambda pid, ms: True
+    _t10_reg("sidresumed-1111", _T10_KILL_MS + 5 * 60 * 1000)
+    check(detect.resumed_after_kill("sidresumed-1111", _T10_KILL_DT, REG) is True,
+          "test_resumed_after_kill_not_a_candidate: ordering holds with a start-matched pid")
+    check(detect.resumed_after_kill("sidresumed-2222", _T10_KILL_DT, REG) is False,
+          "test_resumed_after_kill_not_a_candidate: no matching entry -> not resumed")
+finally:
+    detect.__dict__["_ps_start_matches"] = _real_ps
+    _t10_reg("sidresumed-1111", _T10_NOW_MS)   # restore the resumed shape for the surface check
+doc = json.loads(launch(["list", "--dir", d, "--json"])[0])
+check(doc["total"] == 0, "test_resumed_after_kill_not_a_candidate: resumed session is not a --json row")
+
+# --- test_resumed_idle_side_note_text_verbatim -----------------------------------------
+clear_reg()
+d = proj_with([("sididle-3333.jsonl", KILL_TS, int(_T10_KILL_TS))])
+_t10_reg("sididle-3333", _T10_NOW_MS)        # resumed now, transcript ends at the kill -> idle
+os.makedirs(os.path.join(d, "sididle-3333"))
+with open(os.path.join(d, "sididle-3333", "custom-title.json"), "w") as fh:
+    json.dump({"customTitle": "Fix the parser"}, fh)
+out = run([], stdin=json.dumps({"transcript_path": os.path.join(d, "NEW.jsonl"),
+                                "session_id": "NEW", "source": "startup"}))
+o = json.loads(out)
+banner = o.get("systemMessage", "")
+expected = ("Fix the parser (sididle-) was resumed at %s but has done nothing since. "
+            "You may want to look at it." % _dt.datetime.fromtimestamp(_T10_NOW_MS / 1000).strftime("%H:%M"))
+check(expected in banner, "test_resumed_idle_side_note_text_verbatim: verbatim side note in the banner")
+check(o.get("hookSpecificOutput", {}).get("additionalContext", "").find("has done nothing since") >= 0,
+      "test_resumed_idle_side_note_text_verbatim: side note also reaches additionalContext")
+check("INTERRUPTED SESSION" not in banner,
+      "test_resumed_idle_side_note_text_verbatim: a resumed-idle session is NOT offered as a resume")
+
+# --- test_side_note_not_in_picker_rows ---------------------------------------------------
+clear_reg()
+d = proj_with([("sididle-4444.jsonl", KILL_TS, int(_T10_KILL_TS)),
+               ("stalled-5555.jsonl", STALL, int(_T10_KILL_TS - 60))])
+_t10_reg("sididle-4444", _T10_NOW_MS)
+out = run([], stdin=json.dumps({"transcript_path": os.path.join(d, "NEW.jsonl"),
+                                "session_id": "NEW", "source": "startup"}))
+banner = json.loads(out).get("systemMessage", "")
+check("has done nothing since" in banner and "ping?" in banner,
+      "test_side_note_not_in_picker_rows: side note appears alongside the real candidate")
+doc = json.loads(launch(["list", "--dir", d, "--json"])[0])
+sids = [i["session_id"] for i in doc["items"]]
+check("sididle-4444" not in sids and "stalled-5555" in sids,
+      "test_side_note_not_in_picker_rows: resumed-idle excluded from rows, candidate kept")
+check(bool(doc.get("resumed_idle")) and doc["resumed_idle"][0]["session_id"] == "sididle-4444",
+      "test_side_note_not_in_picker_rows: --json carries resumed_idle")
+check("has done nothing since" not in launch(["list", "--dir", d])[0],
+      "test_side_note_not_in_picker_rows: the side note is never a list row")
+
+# --- test_marked_session_suppressed ------------------------------------------------------
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+d = proj_with([("marked-6666.jsonl", KILL_TS, int(_T10_KILL_TS))])
+out, err, rc = launch(["mark-picked-up", "marked-6666", "--by", "picker-7777"])
+check(rc == 0 and "marked-6666" in out, "test_marked_session_suppressed: mark-picked-up writes the mark")
+doc = json.loads(launch(["list", "--dir", d, "--json"])[0])
+check(doc["total"] == 0, "test_marked_session_suppressed: a marked session is not offered")
+out, _, rc = launch(["recommended", "--dir", d])
+check(rc == 0 and "No interrupted session" in out, "test_marked_session_suppressed: not recommended either")
+outj = json.loads(launch(["tail", "marked-6666", "--dir", d, "--no-audit", "--json"])[0])
+check(outj.get("picked_up_by") == {"by": "picker-7777", "how": "marked"},
+      "test_marked_session_suppressed: tail --json reports picked_up_by (never a resume offer)")
+bad_state = os.path.join(tempfile.mkdtemp(), "nope")
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = bad_state
+out, err, rc = launch(["mark-picked-up", "x", "--by", "y"])
+check(rc == 2 and "RESUME_INTERRUPTED_STATE_DIR" in err,
+      "test_marked_session_suppressed: an invalid state-dir override aborts loudly, naming the variable")
+
+# --- test_marked_but_picker_interrupted_offers_picker_continuing --------------------------
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+d = proj_with([("marked-8888.jsonl", KILL_TS, int(_T10_KILL_TS)),
+               ("cont-9999.jsonl", STALL, int(_T10_KILL_TS - 30))])
+os.makedirs(os.path.join(d, "marked-8888"))
+with open(os.path.join(d, "marked-8888", "custom-title.json"), "w") as fh:
+    json.dump({"customTitle": "Old work item"}, fh)
+out, _, rc = launch(["mark-picked-up", "marked-8888", "--by", "cont-9999"])
+check(rc == 0, "test_marked_but_picker_interrupted_offers_picker_continuing: mark written")
+doc = json.loads(launch(["list", "--dir", d, "--json"])[0])
+sids = [i["session_id"] for i in doc["items"]]
+check("marked-8888" not in sids and "cont-9999" in sids,
+      "test_marked_but_picker_interrupted_offers_picker_continuing: old suppressed, picker kept")
+check("continuing" in launch(["list", "--dir", d])[0] and "Old work item" in launch(["list", "--dir", d])[0],
+      "test_marked_but_picker_interrupted_offers_picker_continuing: picker row labelled 'continuing <old title>'")
+
+# --- test_forked_continuation_detected_by_uuid -------------------------------------------
+clear_reg()
+d = proj_with([("oldfork-1010.jsonl", KILL_TS, int(_T10_KILL_TS - 1800))])
+FORK_TS = [dict(U("continuing the work"), uuid="u-old-3", timestamp=_isots(_T10_KILL_TS - 60)),
+           dict(A("picked it up"), uuid="u-new-1", timestamp=_isots(_T10_KILL_TS - 30))]
+d2path = os.path.join(d, "forksid-1111.jsonl")
+with open(d2path, "w") as fh:
+    for r in FORK_TS:
+        fh.write(json.dumps(r) + "\n")
+os.utime(d2path, (time.time() - 60, time.time() - 60))   # newer than the old transcript
+check(detect.picked_up_by(os.path.join(d, "oldfork-1010.jsonl"), d, REG) == ("forksid-1111", "continued"),
+      "test_forked_continuation_detected_by_uuid: a newer transcript sharing the last uuid -> continued")
+doc = json.loads(launch(["list", "--dir", d, "--json"])[0])
+check("oldfork-1010" not in [i["session_id"] for i in doc["items"]],
+      "test_forked_continuation_detected_by_uuid: the forked-away original is not offered")
+
+# --- test_takeover_journal_counts_as_picked_up --------------------------------------------
+clear_reg()
+_t10_journal("rootR-1212", [{"kind": "wall", "sid": "takesrc-1313", "ts": _isots(_T10_KILL_TS),
+                             "key_hint": "HzPw", "line": "Budget has been exceeded"},
+                            {"kind": "launch", "tk": "tk1", "successor": "succ-1414",
+                             "route": "terminal"}])
+d = proj_with([("takesrc-1313.jsonl", KILL_TS, int(_T10_KILL_TS))])
+check(detect.picked_up_by(os.path.join(d, "takesrc-1313.jsonl"), d, REG) == ("succ-1414", "takeover"),
+      "test_takeover_journal_counts_as_picked_up: journal wall+launch -> taken over by the successor")
+doc = json.loads(launch(["list", "--dir", d, "--json"])[0])
+check(doc["total"] == 0, "test_takeover_journal_counts_as_picked_up: a taken-over source is not offered")
+
+# --- test_journal_absent_falls_back --------------------------------------------------------
+os.environ.pop("FA_TAKEOVER_DIR", None)
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()   # no marks
+d = proj_with([("bare-1515.jsonl", KILL_TS, int(_T10_KILL_TS))])
+check(detect.picked_up_by(os.path.join(d, "bare-1515.jsonl"), d, REG) is None,
+      "test_journal_absent_falls_back: no journal, no marks, no fork -> None (today's behaviour)")
+out, _, _ = launch(["list", "--dir", d])
+check("RECOMMENDED" in out, "test_journal_absent_falls_back: still offered without any pickup evidence")
+os.environ["FA_TAKEOVER_DIR"] = os.path.join(tempfile.mkdtemp(), "does-not-exist")
+check(detect.picked_up_by(os.path.join(d, "bare-1515.jsonl"), d, REG) is None,
+      "test_journal_absent_falls_back: an absent FA_TAKEOVER_DIR is skipped, never an error")
+
+# --- test_lingering_corpse_still_offered ----------------------------------------------------
+clear_reg()
+d = proj_with([("corpse-1616.jsonl", KILL_TS, int(_T10_KILL_TS))])
+_real_ps = detect._ps_start_matches
+try:
+    detect.__dict__["_ps_start_matches"] = lambda pid, ms: True   # pid alive AND start matches
+    _t10_reg("corpse-1616", int((time.time() - 3 * 3600) * 1000))  # started 3h ago, BEFORE the kill
+    check(detect.resumed_after_kill("corpse-1616", _T10_KILL_DT, REG) is False,
+          "test_lingering_corpse_still_offered: startedAt BEFORE the kill is not a resume")
+    check(detect.picked_up_by(os.path.join(d, "corpse-1616.jsonl"), d, REG) is None,
+          "test_lingering_corpse_still_offered: not picked up on the resumed route")
+    out, _, _ = launch(["list", "--dir", d])
+    check("RECOMMENDED" in out,
+          "test_lingering_corpse_still_offered: the 0.8.4 kill-outranks-registry behaviour stays")
+finally:
+    detect.__dict__["_ps_start_matches"] = _real_ps
+
+# --- test_limit_kill_same_key_pre_reset_never_suggests_resume -------------------------------
+clear_reg()
+_t10_journal("rootL-1717", [{"kind": "wall", "sid": "lin-1818", "ts": _isots(_T10_KILL_TS),
+                             "key_hint": "HzPw", "line": "Budget has been exceeded"},
+                            {"kind": "launch", "tk": "tk2", "successor": "drv-1919",
+                             "route": "terminal"}])
+d = proj_with([("lin-1818.jsonl", KILL_TS, int(_T10_KILL_TS))])   # killed 1h ago: pre-reset
+out = run([], stdin=json.dumps({"transcript_path": os.path.join(d, "NEW.jsonl"),
+                                "session_id": "NEW", "source": "startup"}))
+o = json.loads(out)
+banner = o.get("systemMessage", "")
+ctx = o.get("hookSpecificOutput", {}).get("additionalContext", "")
+check("drv-1919"[:8] in banner and "taken over by" in banner.lower(),
+      "test_limit_kill_same_key_pre_reset_never_suggests_resume: the notice names the driver")
+check('Say "continue" to resume' not in banner,
+      "test_limit_kill_same_key_pre_reset_never_suggests_resume: pre-reset, resuming is NEVER suggested")
+check("takeback" not in banner and "takeback" not in ctx,
+      "test_limit_kill_same_key_pre_reset_never_suggests_resume: no take-back offer before the reset")
+check("drv-1919"[:8] in ctx, "test_limit_kill_same_key_pre_reset_never_suggests_resume: context offers checking the driver instead")
+KILL_OLD = [dict(r, timestamp=_isots(_T10_KILL_TS - 72 * 3600)) for r in KILL_TS]
+d_old = proj_with([("lin-1818.jsonl", KILL_OLD, int(_T10_KILL_TS - 72 * 3600))])
+out = run([], stdin=json.dumps({"transcript_path": os.path.join(d_old, "NEW.jsonl"),
+                                "session_id": "NEW", "source": "startup"}))
+o = json.loads(out)
+check("takeback" in o.get("hookSpecificOutput", {}).get("additionalContext", ""),
+      "test_limit_kill_same_key_pre_reset_never_suggests_resume: after the reset, take-back is offered as an option")
+
+# --- test_successor_notice_names_lineage ----------------------------------------------------
+clear_reg()
+_t10_journal("rootR-2020", [{"kind": "wall", "sid": "src-2121", "ts": _isots(_T10_KILL_TS),
+                             "key_hint": "HzPw", "line": "Budget has been exceeded"},
+                            {"kind": "launch", "tk": "tk3", "successor": "succdead-2222",
+                             "route": "terminal"}])
+d = proj_with([("succdead-2222.jsonl", KILL_TS, int(_T10_KILL_TS))])
+out = run([], stdin=json.dumps({"transcript_path": os.path.join(d, "NEW.jsonl"),
+                                "session_id": "NEW", "source": "startup"}))
+o = json.loads(out)
+banner = o.get("systemMessage", "")
+ctx = o.get("hookSpecificOutput", {}).get("additionalContext", "")
+check("lineage" in banner.lower() and "src-2121"[:8] in banner,
+      "test_successor_notice_names_lineage: a dead successor's notice names its lineage")
+check("src-2121"[:8] in ctx, "test_successor_notice_names_lineage: the lineage reaches additionalContext too")
+
+# --- --help pins the new surface ------------------------------------------------------------
+check("mark-picked-up" in launch(["--help"])[0], "--help documents mark-picked-up")
+
+# --- Task 10 env cleanup ----------------------------------------------------------------------
+clear_reg()
+for k, v in (("XDG_STATE_HOME", _T10_XDG), ("RESUME_INTERRUPTED_STATE_DIR", _T10_STATE),
+             ("FA_TAKEOVER_DIR", _T10_FA)):
+    if v is None:
+        os.environ.pop(k, None)
+    else:
+        os.environ[k] = v
 
 print("\n%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)

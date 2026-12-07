@@ -32,7 +32,7 @@ session id, a `.jsonl` path, a pasted `ID: …` row, or a "📡 <model> · <xx>"
   by its window title" below), confirm the full id, then `interrupted tail <full-id>`.
 - Then go to step 4 of the recovery procedure (reconstruct intent) with that transcript.
 
-**CLI shape:** `interrupted [list|recommended|tail SESSION] [options]`. Options may come
+**CLI shape:** `interrupted [list|recommended|tail SESSION|mark-picked-up OLD --by NEW] [options]`. Options may come
 before or after the subcommand. An `unknown argument` error means an **old installed copy**
 (≤ 0.8.5, subcommand only first): put the subcommand first, e.g.
 `interrupted tail <id> --project <path>`, and do not go looking for another binary.
@@ -219,6 +219,38 @@ is exactly where the two can disagree and turn a correct verdict into a wrong on
    that never landed in the transcript at all.
 5. **Continue** — pick up the task, or ask one crisp clarifying question if the intent is
    ambiguous. If the user has clearly moved on, mention the unfinished item once and drop it.
+6. **Record the pickup** — see the next section.
+
+## After resuming — record the pickup (v0.9.0)
+
+After you resume session X **in this session** (any route: `claude --resume`, in-app
+`/resume`, or continuing X's work here), run:
+
+```
+interrupted mark-picked-up X --by <this session's id>
+```
+
+This writes X to the picked-up marks file — the `interrupted` tool's ONE writable path — so
+every later surface (the SessionStart notice, `recommended`, `list`, `tail`) stops offering
+X: its work is already continued here. If THIS session is itself later interrupted, X's
+work comes back offered on this session's row, labelled `continuing "<X's title>"` — the
+newest context wins.
+
+**What the notice may already have told you (v0.9.0 wording):**
+
+- A **resumed-but-idle** session — killed, then resumed (its registry entry started after
+  the kill), but with no assistant work since — is never offered as a candidate. It gets
+  ONE side-note line after the candidates, verbatim:
+  `<title> (<sid8>) was resumed at HH:MM but has done nothing since. You may want to look at it.`
+  Treat it as a suggestion to look, never an order — and never as permission to ignore it;
+  the user decides.
+- A **limit-killed session with a takeover lineage** (a free-agents successor already
+  launched) is suppressed: the notice names the driver — `Taken over by <sid8> — alive|ended`
+  — and offers to check the successor instead of resuming. Before a reset it NEVER suggests
+  resuming the killed session (that would burn the last of the old key); after a reset it
+  offers `fa-takeover takeback <sid8>` as one option — a suggestion, never an instruction.
+- A **takeover successor** that itself died is a normal interrupted session, but its notice
+  names its lineage (root + source) so you do not assume it was the sole successor.
 
 ## Listing all interrupted sessions (browse & pick)
 
@@ -274,7 +306,11 @@ it scans *all projects*. `--project`/`--dir` pin one project, `--all-projects` f
 **Liveness:** a transcript ending in a terminal API error (limit-kill/api-error/
 connection-drop) is dead even if its launcher pid still shows alive in `~/.claude/sessions` —
 the kill outranks the registry; the registry only filters ambiguous tails, so a live,
-progressing session is never offered.
+progressing session is never offered. The one exception cuts the other way (v0.9.0): a
+registry entry whose start is AFTER the kill is a manual **resume**, not a corpse — that
+session is not offered either, only side-noted (see "After resuming" above). Sessions
+already picked up — marked, continued under a new id, or taken over by a free-agents
+successor — are suppressed from every surface the same way.
 
 **Offer the candidates with AskUserQuestion — routine, not optional:** the `>` row first,
 labelled "(Recommended)", plus the next up to three substantive `[work]` rows; each option's
