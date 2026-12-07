@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.9.0] — 2026-12-07
+
+### Added — never offer a session whose work was already picked up
+
+- A session whose work was already continued is suppressed from the SessionStart notice,
+  `recommended`, `list` and `tail`, when any of four routes says so: **resumed** after its
+  kill (the live registry entry's `startedAt` is AFTER the kill — a manual
+  `claude --resume`/in-app `/resume`, not a lingering corpse), **marked** via the new
+  `interrupted mark-picked-up <old-sid> --by <new-sid>` (the tool's first writable path: the
+  picked-up marks file, atomic, 0600), **continued** under a newer transcript that shares
+  its last record uuid (a resumed fork), or **taken over** by a free-agents takeover
+  successor (lineage journal via `FA_TAKEOVER_DIR`; absent → today's behaviour). The 0.8.4
+  rule — the kill outranks the registry — is unchanged for true corpses, now tested against
+  a real live process whose start precedes the kill.
+- The picker-upper is offered instead, labelled `continuing "<old title>"`, when it is
+  itself interrupted — the newest context wins.
+- A resumed-but-idle session — resumed, but no assistant work since — is never a
+  candidate: one side-note line after the candidates, verbatim: "<title> (<sid8>) was
+  resumed at HH:MM but has done nothing since. You may want to look at it."
+- A limit-killed session with a takeover lineage gets a driver-naming notice
+  ("Taken over by <sid8> — alive|ended") that offers to check the successor instead of
+  resuming; before a reset it never suggests resuming the killed session; after a reset it
+  offers `fa-takeover takeback <sid8>` as one option. A dead takeover successor's notice
+  names its lineage, so the resumer never assumes it was the sole successor.
+- `--json` gained `picked_up_by` (items and `tail`) and a top-level `resumed_idle`;
+  `tail` reports a picked-up session instead of implying a resume.
+- SKILL.md: after resuming X in this session, run `interrupted mark-picked-up X --by <this
+  sid>`; the side-note and lineage wording are documented there.
+
 ## [0.8.8] — 2026-11-30
 
 ### Changed — finding a session by its window title (skill guidance)

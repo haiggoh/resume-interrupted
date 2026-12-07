@@ -771,6 +771,582 @@ def limit_constraint_stale(path, recs=None, now=None):
             "boundary": now_in if stale else None}
 
 
+# --- Task 10: Picked-up session detection ------------------------------------------------
+
+def _state_dir(create=False):
+    """Directory for the picked-up marks file.
+
+    RESUME_INTERRUPTED_STATE_DIR overrides the default; an override that is SET but
+    invalid aborts loudly (CLI path). The HOOK path stays fail-open (exit 0, print nothing).
+    create=True (the CLI write path) makes the default dir; readers never create.
+    """
+    d = os.environ.get("RESUME_INTERRUPTED_STATE_DIR")
+    if d:
+        d = os.path.expanduser(d)
+        if not os.path.isdir(d):
+            return "", ("RESUME_INTERRUPTED_STATE_DIR=%r is not a directory" % d)
+        return d, ""
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    d = os.path.join(base, "resume-interrupted")
+    if create:
+        try:
+            os.makedirs(d, mode=0o700, exist_ok=True)
+        except Exception:
+            return "", ("could not create state dir %s" % d)
+        return d, ""
+    if not os.path.isdir(d):
+        return "", ("state dir %s does not exist (nothing marked yet)" % d)
+    return d, ""
+
+
+def _marks_file(create=False):
+    """Path to the picked-up marks file. Returns (path, error)."""
+    d, err = _state_dir(create)
+    if err:
+        return "", err
+    return os.path.join(d, "picked-up.json"), ""
+
+
+def _read_marks():
+    """Read the picked-up marks file. Returns dict or {} on any error (hook-safe)."""
+    path, err = _marks_file()
+    if err:
+        return {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {}
+
+
+def _write_marks_atomic(marks):
+    """Atomically write the picked-up marks file (tmp + os.replace, mode 0600).
+
+    Raises on error (CLI path); hook path should catch and stay fail-open.
+    """
+    path, err = _marks_file(create=True)
+    if err:
+        raise _CliError(err)
+    tmp = path + ".tmp.%d" % os.getpid()
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(marks, fh)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except Exception:
+            pass
+        raise
+
+
+def _lineage_journal_root():
+    """Root directory for free-agents lineage journals.
+
+    Returns (root, error). Absent -> (None, "") to signal 'skip' not 'fail'.
+    """
+    override = os.environ.get("FA_TAKEOVER_DIR")
+    if override:
+        d = os.path.expanduser(override)
+        if not os.path.isdir(d):
+            return None, "FA_TAKEOVER_DIR=%r is not a directory" % d
+        return d, ""
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    d = os.path.join(base, "free-agents", "takeovers", "lineage")
+    if not os.path.isdir(d):
+        return None, ""
+    return d, ""
+
+
+def _read_lineage_journal(root, root_sid):
+    """Read a lineage journal for root_sid. Returns list of parsed JSON lines, or [] on error/absent."""
+    path = os.path.join(root, "%s.jsonl" % root_sid)
+    out = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    out.append(json.loads(line))
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return out
+
+
+def _find_takeover_successor(root, source_sid):
+    """Find a takeover successor for source_sid in the lineage journals.
+
+    Scans all journals for a 'wall' event naming source_sid followed by a 'launch'
+    event in the same journal. Returns (successor_sid, journal_root_sid) or (None, None).
+    """
+    try:
+        for fname in os.listdir(root):
+            if not fname.endswith(".jsonl"):
+                continue
+            journal_sid = fname[:-6]
+            events = _read_lineage_journal(root, journal_sid)
+            saw_wall = False
+            for ev in events:
+                if ev.get("kind") == "wall" and ev.get("sid") == source_sid:
+                    saw_wall = True
+                elif saw_wall and ev.get("kind") == "launch":
+                    succ = ev.get("successor")
+                    if succ:
+                        return succ, journal_sid
+    except Exception:
+        pass
+    return None, None
+
+
+def _registry_live_started_at(session_id, registry_dir=None):
+    """startedAt (epoch ms) of the LIVE registry entry for session_id, else None.
+
+    The same evidence chain as session_live: sessionId match, live pid, ps-start
+    match (a recycled pid is a different process). Only positive evidence returns."""
+    if not session_id:
+        return None
+    d = registry_dir
+    if d is None:
+        d, err = _registry_dir()
+        if err:
+            return None
+    try:
+        entries = glob.glob(os.path.join(d, "*.json"))
+    except Exception:
+        return None
+    for path in entries:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                rec = json.load(fh)
+        except Exception:
+            continue
+        if rec.get("sessionId") != session_id:
+            continue
+        try:
+            pid = int(rec.get("pid") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not pid or not _pid_alive(pid):
+            continue
+        started = rec.get("startedAt")
+        if isinstance(started, (int, float)) and _ps_start_matches(pid, float(started)):
+            return float(started)
+    return None
+
+
+def resumed_after_kill(session_id, kill_ts, registry_dir=None):
+    """True when a LIVE registry entry for session_id started AFTER kill_ts.
+
+    A manual resume keeps the session id in a new pid (Phase 0 receipt c), so its
+    startedAt sits after the kill: a RESUMED process, not a lingering corpse. The
+    0.8.4 corpse (process started BEFORE the kill) stays a candidate — that
+    precedence is untouched; this only recognises the resumed case."""
+    if not session_id or kill_ts is None:
+        return False
+    started_ms = _registry_live_started_at(session_id, registry_dir)
+    return started_ms is not None and started_ms > kill_ts.timestamp() * 1000
+
+
+def idle_since(path, started_at_ms):
+    """True when no assistant record in the transcript has a timestamp after started_at_ms.
+
+    Transcript records carry ISO timestamp; parse with existing _parse_iso_utc.
+    Missing/absent timestamps: treat as idle-favouring only when NO assistant record
+    carries any timestamp after the startedAt — absence of evidence of work is what
+    this function checks; be conservative exactly as the plan words it.
+    """
+    recs = _records(path)
+    for rec in recs:
+        m = rec.get("message", {})
+        if m.get("role") != "assistant":
+            continue
+        ts = _parse_iso_utc(rec.get("timestamp"))
+        if ts is not None:
+            if ts.timestamp() * 1000 > started_at_ms:
+                return False
+    # No assistant record with timestamp after started_at_ms -> idle
+    return True
+
+
+def _resumed_idle_sessions(proj, current_sid=None):
+    """Sessions killed by a terminal API error whose registry entry is a LATER process
+    (a manual resume) and whose transcript shows no assistant work after that resume:
+    the resumed-but-idle heads-up set. Information only — never candidates (the
+    picked-up suppression removes them from every offer surface)."""
+    out = []
+    for f in _prior_files(proj, current_sid or ""):
+        info = classify(f)
+        if not info["interrupted"] or _headless(info) or not _terminal_kill(info):
+            continue
+        kill_ts, _ = _kill_time_utc(f, None)
+        if kill_ts is None:
+            continue
+        started_ms = _registry_live_started_at(_sid_of(f))
+        if started_ms is None or started_ms <= kill_ts.timestamp() * 1000:
+            continue
+        if not idle_since(f, started_ms):
+            continue
+        out.append({"session_id": _sid_of(f), "path": f,
+                    "title": _session_title(f), "started_at_ms": started_ms})
+    return out
+
+
+def _lineage_of_successor(sid):
+    """(lineage_root, source_sid) when sid is a takeover SUCCESSOR in some lineage
+    journal, else None. The source is the last `wall` before the launch naming it."""
+    root, _ = _lineage_journal_root()
+    if not root:
+        return None
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return None
+    for fname in names:
+        if not fname.endswith(".jsonl"):
+            continue
+        events = _read_lineage_journal(root, fname[:-6])
+        last_wall = None
+        for ev in events:
+            if ev.get("kind") == "wall":
+                last_wall = ev.get("sid")
+            elif ev.get("kind") == "launch" and ev.get("successor") == sid:
+                return (fname[:-6], last_wall or "")
+    return None
+
+
+def _taken_over_session(proj, current_sid=None):
+    """The first (newest) interrupted, terminal-kill session that a takeover successor
+    already picked up: (path, info, successor_sid), or None."""
+    for f in _prior_files(proj, current_sid or ""):
+        info = classify(f)
+        if not info["interrupted"] or _headless(info) or not _terminal_kill(info):
+            continue
+        pu = picked_up_by(f, proj)
+        if pu and pu[1] == "takeover":
+            return (f, info, pu[0])
+    return None
+
+
+def _find_continuation_by_uuid(proj, path):
+    """Find a newer transcript in proj_dir containing this transcript's last record uuid.
+
+    Returns (continuation_sid, continuation_path) or (None, None).
+    Grep -F-style substring scan, files newer than this one only.
+    """
+    recs = _records(path)
+    if not recs:
+        return None, None
+    # Find the last record's uuid (from the message, if present)
+    last_uuid = None
+    for rec in reversed(recs):
+        uid = rec.get("uuid")
+        if uid:
+            last_uuid = uid
+            break
+    if not last_uuid:
+        return None, None
+
+    this_mtime = os.path.getmtime(path)
+    for f in _prior_files(proj, ""):
+        if os.path.getmtime(f) <= this_mtime:
+            continue
+        try:
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                content = fh.read()
+            if last_uuid in content:
+                return _sid_of(f), f
+        except Exception:
+            continue
+    return None, None
+
+
+def picked_up_by(path, proj_dir, registry_dir=None):
+    """Return (by_sid, how) where how in {'resumed', 'marked', 'continued', 'takeover'}.
+
+    Checked in order:
+    1. resumed_after_kill (by_sid = the live registry session's sessionId; how="resumed")
+    2. marks file (how="marked")
+    3. newer transcript with this transcript's last uuid (how="continued")
+    4. free-agents lineage journal launch whose source is this sid (how="takeover")
+    """
+    sid = _sid_of(path)
+    info = classify(path)
+
+    # 1. resumed_after_kill - need the kill timestamp
+    if info.get("reason") in ("limit-kill", "api-error", "connection-drop"):
+        kill_ts, _ = _kill_time_utc(path)
+        if kill_ts and resumed_after_kill(sid, kill_ts, registry_dir):
+            # The "by_sid" is the live registry session's sessionId (which is the same sid)
+            return (sid, "resumed")
+
+    # 2. marks file
+    marks = _read_marks()
+    if sid in marks:
+        entry = marks[sid]
+        by_sid = entry.get("by")
+        if by_sid:
+            return (by_sid, "marked")
+
+    # 3. continuation by uuid
+    cont_sid, _ = _find_continuation_by_uuid(proj_dir, path)
+    if cont_sid:
+        return (cont_sid, "continued")
+
+    # 4. takeover journal
+    journal_root, _ = _lineage_journal_root()
+    if journal_root:
+        succ_sid, _ = _find_takeover_successor(journal_root, sid)
+        if succ_sid:
+            return (succ_sid, "takeover")
+
+    return None
+
+
+def _format_side_note(title, sid8, resume_time_local):
+    """Format the side note text verbatim per Global Constraint 4."""
+    return '%s (%s) was resumed at %s but has done nothing since. You may want to look at it.' % (
+        title, sid8, resume_time_local.strftime("%H:%M")
+    )
+
+
+class _CliError(Exception):
+    pass
+
+
+def _cli_mark_picked_up(old_sid, new_sid):
+    """Handle 'interrupted mark-picked-up <old-sid> --by <new-sid>'."""
+    if not old_sid:
+        raise _CliError("mark-picked-up needs an old session id: "
+                        "mark-picked-up <old-sid> --by <new-sid>")
+    if not new_sid:
+        raise _CliError("mark-picked-up needs --by <new-sid>")
+
+    marks = _read_marks()
+    marks[old_sid] = {"by": new_sid, "at": datetime.datetime.now(datetime.timezone.utc).isoformat()}
+    _write_marks_atomic(marks)
+    print("Marked %s as picked up by %s" % (old_sid, new_sid))
+    return 0
+
+
+def _cli(argv):
+    """The public `interrupted` command."""
+    try:
+        opts = _parse_cli(argv)
+    except _CliError as e:
+        sys.stderr.write("interrupted: %s\n" % e)
+        return 2
+
+    if opts["cmd"] == "help":
+        sys.stdout.write(CLI_USAGE)
+        return 0
+
+    if opts["cmd"] == "tail":
+        try:
+            return _run_tail(opts)
+        except _CliError as e:
+            sys.stderr.write("interrupted: %s\n" % e)
+            return 2
+
+    if opts["cmd"] == "mark-picked-up":
+        try:
+            return _cli_mark_picked_up(opts.get("target"), opts.get("by"))
+        except _CliError as e:
+            sys.stderr.write("interrupted: %s\n" % e)
+            return 2
+
+    return _cli_list_surface(opts)
+
+
+def _cli_list_surface(opts):
+    """The list / recommended / --json browse surface (restored verbatim behaviour:
+    mode resolution, pagination, the complete JSON contract)."""
+    all_projects = opts["all_projects"]
+    mode_label = None
+    auto_proj = None
+    if opts.get("project") or opts.get("dir"):
+        mode_label = "project (explicit --project/--dir)"
+    elif all_projects:
+        mode_label = "all projects (--all-projects)"
+    else:
+        mode, auto_proj, label = _suggest_mode()
+        mode_label = "auto — " + label
+        if mode == "all":
+            all_projects = True
+    if all_projects:
+        root = _projects_root()
+        if os.environ.get("RESUME_INTERRUPTED_PROJECTS_ROOT") and not os.path.isdir(root):
+            sys.stderr.write("interrupted: RESUME_INTERRUPTED_PROJECTS_ROOT is set but %r is "
+                             "not a directory\n" % root)
+            return 2
+        try:
+            mtime_floor = _all_projects_mtime_floor()
+        except _CliError as e:
+            sys.stderr.write("interrupted: %s\n" % e)
+            return 2
+        rows, rec_path = _collect_rows(None, all_projects=True, mtime_floor=mtime_floor,
+                                       include_headless=opts["include_headless"])
+        proj = root
+    else:
+        proj = _resolve_project_dir(opts) if (opts.get("project") or opts.get("dir")) else auto_proj
+        if proj is None:  # unreachable in practice (mode "all" flips all_projects above); fail loud, never guess
+            sys.stderr.write("interrupted: could not resolve a project directory for this mode\n")
+            return 2
+        if not os.path.isdir(proj):
+            if opts["json"]:
+                print(json.dumps({"project_dir": proj, "total": 0, "items": [],
+                                  "error": "no such project transcript directory",
+                                  "mode": mode_label}))
+            else:
+                print("mode: %s" % mode_label)
+                print("No project transcript directory found (%s)." % proj)
+            return 0
+        rows, rec_path = _collect_rows(proj, include_headless=opts["include_headless"])
+
+    if opts["cmd"] == "recommended":
+        rec = [(f, i) for f, i in rows if f == rec_path]
+        if opts["json"]:
+            print(json.dumps({"project_dir": proj, "mode": mode_label,
+                              "recommended": _row_json(rec[0][0], rec[0][1], rec_path)
+                              if rec else None}))
+        else:
+            print("mode: %s" % mode_label)
+            if rec:
+                print(_render_row(rec[0][0], rec[0][1], rec_path))
+            else:
+                print("No interrupted session with substantive work across all project folders."
+                      if all_projects
+                      else "No interrupted session with substantive work in this project.")
+        return 0
+
+    if opts["json"]:
+        # Never paginated: the JSON contract is the complete set.
+        if all_projects:
+            idle = []
+            for pd in _all_project_dirs():
+                idle.extend(_resumed_idle_sessions(pd))
+        else:
+            idle = _resumed_idle_sessions(proj)
+        print(json.dumps({"project_dir": proj, "mode": mode_label, "total": len(rows),
+                          "items": [_row_json(f, i, rec_path) for f, i in rows],
+                          "resumed_idle": [
+                              {"session_id": r["session_id"], "title": r["title"] or "",
+                               "resumed_at": datetime.datetime.fromtimestamp(
+                                   r["started_at_ms"] / 1000).strftime("%H:%M")}
+                              for r in idle]}))
+        return 0
+
+    if not rows:
+        print("mode: %s" % mode_label)
+        print("No interrupted sessions found across all project folders." if all_projects
+              else "No interrupted sessions found in this project.")
+        return 0
+
+    blocks = [_render_row(f, i, rec_path) for f, i in rows]
+    # The budget is a ceiling on the WHOLE output, so the fixed header, trailer and
+    # pagination footer are charged to it rather than being allowed to push a page
+    # over the edge.
+    budget = opts["max_chars"]
+    if budget:
+        budget = max(1, budget - (len(LIST_HEADER_CROSS if all_projects else LIST_HEADER)
+                                  + len(LIST_TRAILER) + FOOTER_RESERVE))
+    shown, start, has_more = _paginate(blocks, opts["limit"], budget, opts["page"])
+    if not shown:
+        print("Page %d is past the end (%d session(s) total)." % (opts["page"], len(rows)))
+        return 0
+
+    parts = ["mode: %s" % mode_label,
+             LIST_HEADER_CROSS if all_projects else LIST_HEADER]
+    parts.extend(shown)
+    if start or has_more:
+        parts.append("\n  Showing %d-%d of %d." % (start + 1, start + len(shown), len(rows)))
+        if has_more:
+            parts.append("  Next: %s" % _next_page_cmd(opts, opts["page"] + 1))
+    parts.append(LIST_TRAILER)
+    text = "\n".join(parts)
+    if opts["max_chars"] and len(text) > opts["max_chars"]:
+        # A page always carries at least one WHOLE session, so a budget too small to
+        # hold one session plus the fixed header cannot be honoured. Shipping the
+        # session and saying so beats both a silent overshoot and a session that no
+        # page could ever reach.
+        text += ("\n  (--max-chars %d is smaller than one session plus this header, "
+                 "so one session is shown anyway.)" % opts["max_chars"])
+    print(text)
+    return 0
+
+
+def _parse_cli(argv):
+    """Hand-rolled rather than argparse so that --list stays a first-class alias for
+    the list subcommand, and so an unrecognised flag is a loud error instead of a
+    silent no-op. argv is the full sys.argv."""
+    args = list(argv[1:])
+    opts = {"cmd": None, "project": None, "dir": None, "limit": 0, "page": 1,
+            "max_chars": CLI_MAX_CHARS_DEFAULT, "json": False, "all": False,
+            "all_projects": False,
+            "target": None, "records": TAIL_RECORDS_DEFAULT, "chars": TAIL_CHARS_DEFAULT,
+            "no_audit": False, "include_headless": False}
+    # The subcommand may sit anywhere, not only first: `interrupted --project P tail ID`
+    # failed with "unknown argument tail" (2026-11-18) because the skill teaches options
+    # first. A valued option consumes its value below, so `--project tail` is never misread.
+    subcommands = ("list", "recommended", "tail", "help", "mark-picked-up")
+    valued = {"--project": "project", "--dir": "dir", "--limit": "limit",
+              "--page": "page", "--max-chars": "max_chars",
+              "--records": "records", "--chars": "chars", "--by": "by"}
+    floors = {"page": 1, "records": 1, "chars": 20}
+    while args:
+        a = args.pop(0)
+        if a in valued:
+            key = valued[a]
+            if not args:
+                raise _CliError("%s needs a value" % a)
+            v = args.pop(0)
+            if key in ("limit", "page", "max_chars", "records", "chars"):
+                try:
+                    v = int(v)
+                except ValueError:
+                    raise _CliError("%s needs a whole number, not %s" % (a, v))
+                floor = floors.get(key, 0)
+                if v < floor:
+                    raise _CliError("%s must be %d or more" % (a, floor))
+            opts[key] = v
+        elif a == "--no-audit":
+            opts["no_audit"] = True
+        elif a == "--include-headless":
+            opts["include_headless"] = True
+        elif a in subcommands and opts["cmd"] is None:
+            opts["cmd"] = a
+        elif opts["cmd"] in ("tail", "mark-picked-up") and not a.startswith("-") and opts["target"] is None:
+            opts["target"] = a
+        elif a == "--list":
+            if opts["cmd"] is None:
+                opts["cmd"] = "list"
+        elif a == "--json":
+            opts["json"] = True
+        elif a == "--all":
+            opts["all"] = True
+            opts["limit"] = 0
+            opts["max_chars"] = 0
+        elif a == "--all-projects":
+            opts["all_projects"] = True
+        elif a in ("-h", "--help"):
+            opts["cmd"] = "help"
+        else:
+            raise _CliError("unknown argument %s (try: interrupted --help)" % a)
+    if opts["all_projects"] and (opts["project"] or opts["dir"]):
+        raise _CliError("--all-projects scans every project folder; --project/--dir pick ONE")
+    if opts["cmd"] is None:
+        opts["cmd"] = "list"
+    return opts
+
+
 def _prior_files(proj, current_sid):
     files = [f for f in glob.glob(os.path.join(proj, "*.jsonl"))
              if os.path.basename(f) != "%s.jsonl" % current_sid]
@@ -792,6 +1368,8 @@ def _recommended(proj, current_sid):
             continue  # SessionStart notice uses the default: headless transcripts stay out
         if session_live(_sid_of(f)) and not _terminal_kill(info):
             continue
+        if picked_up_by(f, proj):
+            continue  # v0.9.0: someone already picked this up — never re-offer it
         if not info["has_work"]:
             continue
         if _maybe_running(f, _registry_ok()):
@@ -890,7 +1468,17 @@ def _orphaned_queued_notes(proj, current_sid):
     return out
 
 
-def _emit_auto(path, info, others):
+def _idle_note_lines(idle_notes):
+    """The verbatim per-session side-note lines (Global Constraint 4 wording)."""
+    out = []
+    for r in idle_notes or []:
+        when = datetime.datetime.fromtimestamp(r["started_at_ms"] / 1000)
+        out.append(_format_side_note(r.get("title") or "untitled session",
+                                     r["session_id"][:8], when))
+    return out
+
+
+def _emit_auto(path, info, others, idle_notes=None, lineage=None):
     ts = _session_time_str(path)
     d = _quote(info["dangling"])
     queued = queued_prompts(_records(path))
@@ -938,7 +1526,15 @@ def _emit_auto(path, info, others):
                      % (len(queued), "s" if len(queued) != 1 else ""))
         for note in queued:
             lines.append("  · \"%s\"" % _quote(note, 90))
-    lines += ["Say \"continue\" to resume, or \"list interrupted\" to browse.", rule]
+    lines += ["Say \"continue\" to resume, or \"list interrupted\" to browse."]
+    # v0.9.0: resumed-but-idle sessions are flagged AFTER the candidates — never as
+    # candidates or picker rows themselves (they are suppressed upstream).
+    for note in _idle_note_lines(idle_notes):
+        lines.append(note)
+    if lineage:
+        lines.append("Takeover lineage: root %s — this session was the successor of %s."
+                     % ((lineage[0] or "")[:8], (lineage[1] or "")[:8]))
+    lines.append(rule)
     banner = "\n".join(lines)
     # Name the cause the transcript actually recorded. The generic "usage-limit/API error"
     # phrasing invited the agent to assume a quota problem after a mere network blip.
@@ -981,6 +1577,12 @@ def _emit_auto(path, info, others):
                 "follow-up so it isn't lost: %s"
                 % (len(queued), "s" if len(queued) != 1 else "",
                    "; ".join("\"%s\"" % _quote(q, 120) for q in queued)))
+    if idle_notes:
+        ctx += " Also: " + " ".join(_idle_note_lines(idle_notes))
+    if lineage:
+        ctx += (" This session belongs to a takeover lineage (root %s, source %s): do not "
+                "assume it is the sole successor — its source may have been resumed or have "
+                "taken back control." % ((lineage[0] or "")[:8], (lineage[1] or "")[:8]))
     print(json.dumps({"systemMessage": banner,
                       "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}}))
 
@@ -1014,6 +1616,57 @@ def _emit_orphaned_queued_notes(groups):
            "follow-up/to-do so nothing actionable is dropped: %s"
            % (total, "s" if total != 1 else "", flat))
     print(json.dumps({"systemMessage": banner,
+                      "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}}))
+
+
+def _emit_lineage_taken_over(f, succ_sid, idle_notes=None):
+    """v0.9.0: the notice for a limit-killed session a takeover successor already picked
+    up (spec §5.2). Names the driver (alive|ended), offers checking it instead of
+    resuming; before a reset it NEVER suggests resuming; after the reset it names
+    `fa-takeover takeback` as one option — suggestion wording throughout."""
+    ts = _session_time_str(f)
+    state = "alive" if session_live(succ_sid) else "ended"
+    rule = "━" * 46
+    lines = [rule,
+             "⚡️ INTERRUPTED SESSION — taken over by a successor",
+             "Last session (%s) was cut off by a usage/API limit mid-task." % ts,
+             "Taken over by %s — %s. Checking that session is likely the better move."
+             % (succ_sid[:8], state)]
+    fresh = limit_constraint_stale(f)
+    if fresh and fresh["stale"]:
+        lines.append("↻ A limit reset has passed since the kill — taking back control is one "
+                     "option: fa-takeover takeback %s." % succ_sid[:8])
+    for note in _idle_note_lines(idle_notes):
+        lines.append(note)
+    lines.append(rule)
+    ctx = ("⚡️ resume-interrupted: your most recent substantive session (%s) was killed by a "
+           "usage/limit error and a takeover successor (%s, %s) took over its work. Do not "
+           "resume the killed session while the successor drives — look at the successor "
+           "instead." % (ts, succ_sid[:8], state))
+    if fresh and fresh["stale"]:
+        ctx += (" A limit reset has passed since the kill (kill time %s UTC), so taking back "
+                "control with `fa-takeover takeback %s` is one option if the user wants it "
+                "— a suggestion, not an instruction."
+                % (fresh["kill_utc"].strftime("%Y-%m-%d %H:%M UTC"), succ_sid[:8]))
+    if idle_notes:
+        ctx += " Also: " + " ".join(_idle_note_lines(idle_notes))
+    print(json.dumps({"systemMessage": "\n".join(lines),
+                      "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}}))
+
+
+def _emit_idle_side_notes(idle_notes):
+    """v0.9.0: the lightweight notice when there is nothing to resume but sessions were
+    resumed and have sat idle since — one side-note line per session, verbatim wording,
+    never a resume offer."""
+    rule = "─" * 46
+    lines = [rule, "⏳ RESUMED BUT IDLE — no resume offer, just a heads-up"]
+    lines.extend(_idle_note_lines(idle_notes))
+    lines.append(rule)
+    ctx = ("resume-interrupted: %d session(s) in this project were resumed but have done "
+           "nothing since their new process started: %s Surface this once as a suggestion; "
+           "do not push, and do not offer them as resume candidates."
+           % (len(idle_notes), " ".join(_idle_note_lines(idle_notes))))
+    print(json.dumps({"systemMessage": "\n".join(lines),
                       "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}}))
 
 
@@ -1159,6 +1812,12 @@ Usage:
                                      EVERY project folder (a session id is unique). An
                                      explicit --project/--dir pins the lookup to that one
                                      folder; --all-projects skips straight to all of them.
+  interrupted mark-picked-up OLD --by NEW
+                                     record that OLD's work was picked up in session NEW —
+                                     the resume-interrupted skill runs this after it resumes
+                                     OLD in the current session. Writes ONLY the picked-up
+                                     marks file; every other path stays read-only. A marked
+                                     session is no longer offered anywhere.
 
 Options and the subcommand may come in any order:
   `interrupted --project P tail ID` == `interrupted tail ID --project P`.
@@ -1199,6 +1858,15 @@ Environment:
   RESUME_INTERRUPTED_PLUGINS_DIR       plugins directory searched for audit-loose-ends
                                        (default ~/.claude/plugins).
   RESUME_INTERRUPTED_SESSIONS_DIR      live-session registry (default ~/.claude/sessions).
+  RESUME_INTERRUPTED_STATE_DIR         picked-up marks dir (default
+                                       ${XDG_STATE_HOME:-~/.local/state}/resume-interrupted).
+                                       Set but not a directory is an error for
+                                       mark-picked-up, never a silent fallback.
+  FA_TAKEOVER_DIR                      free-agents takeover root: its lineage/*.jsonl
+                                       journals say which sessions a takeover successor
+                                       already picked up (default
+                                       ${XDG_STATE_HOME:-~/.local/state}/free-agents/takeovers/lineage;
+                                       absent -> skipped, today's behaviour).
   RESUME_INTERRUPTED_PROJECTS_ROOT     projects root for --all-projects (default
                                        ~/.claude/projects). Set but not a directory is an
                                        error for --all-projects, never a silent fallback.
@@ -1206,7 +1874,8 @@ Environment:
                                        --all-projects recency window in seconds (default
                                        1209600 = 14 days; 0 disables). Invalid is an error.
 
-Read-only: no transcript and no recovery state is ever modified.
+Read-only except `mark-picked-up`: no transcript and no recovery state is ever
+modified; the picked-up marks file is the one thing it writes.
 """ % (TAIL_RECORDS_DEFAULT, TAIL_CHARS_DEFAULT, CLI_MAX_CHARS_DEFAULT)
 
 
@@ -1221,74 +1890,6 @@ LIST_TRAILER = (
     "\n  '>' = most likely the one to resume (most recent session with real work).\n"
     "  [work] had substantive work; [probe] only an unanswered prompt — usually a failed\n"
     "  availability check, but shown in case it was a real request typed on a dead connection.")
-
-
-class _CliError(Exception):
-    pass
-
-
-def _parse_cli(argv):
-    """Hand-rolled rather than argparse so that --list stays a first-class alias for
-    the list subcommand, and so an unrecognised flag is a loud error instead of a
-    silent no-op. argv is the full sys.argv."""
-    args = list(argv[1:])
-    opts = {"cmd": None, "project": None, "dir": None, "limit": 0, "page": 1,
-            "max_chars": CLI_MAX_CHARS_DEFAULT, "json": False, "all": False,
-            "all_projects": False,
-            "target": None, "records": TAIL_RECORDS_DEFAULT, "chars": TAIL_CHARS_DEFAULT,
-            "no_audit": False, "include_headless": False}
-    # The subcommand may sit anywhere, not only first: `interrupted --project P tail ID`
-    # failed with "unknown argument tail" (2026-11-18) because the skill teaches options
-    # first. A valued option consumes its value below, so `--project tail` is never misread.
-    subcommands = ("list", "recommended", "tail", "help")
-    valued = {"--project": "project", "--dir": "dir", "--limit": "limit",
-              "--page": "page", "--max-chars": "max_chars",
-              "--records": "records", "--chars": "chars"}
-    floors = {"page": 1, "records": 1, "chars": 20}
-    while args:
-        a = args.pop(0)
-        if a in valued:
-            key = valued[a]
-            if not args:
-                raise _CliError("%s needs a value" % a)
-            v = args.pop(0)
-            if key in ("limit", "page", "max_chars", "records", "chars"):
-                try:
-                    v = int(v)
-                except ValueError:
-                    raise _CliError("%s needs a whole number, not %s" % (a, v))
-                floor = floors.get(key, 0)
-                if v < floor:
-                    raise _CliError("%s must be %d or more" % (a, floor))
-            opts[key] = v
-        elif a == "--no-audit":
-            opts["no_audit"] = True
-        elif a == "--include-headless":
-            opts["include_headless"] = True
-        elif a in subcommands and opts["cmd"] is None:
-            opts["cmd"] = a
-        elif opts["cmd"] == "tail" and not a.startswith("-") and opts["target"] is None:
-            opts["target"] = a
-        elif a == "--list":
-            if opts["cmd"] is None:
-                opts["cmd"] = "list"
-        elif a == "--json":
-            opts["json"] = True
-        elif a == "--all":
-            opts["all"] = True
-            opts["limit"] = 0
-            opts["max_chars"] = 0
-        elif a == "--all-projects":
-            opts["all_projects"] = True
-        elif a in ("-h", "--help"):
-            opts["cmd"] = "help"
-        else:
-            raise _CliError("unknown argument %s (try: interrupted --help)" % a)
-    if opts["all_projects"] and (opts["project"] or opts["dir"]):
-        raise _CliError("--all-projects scans every project folder; --project/--dir pick ONE")
-    if opts["cmd"] is None:
-        opts["cmd"] = "list"
-    return opts
 
 
 def _resolve_project_dir(opts):
@@ -1311,6 +1912,7 @@ def _collect_rows(proj, all_projects=False, mtime_floor=None, include_headless=F
     cross-project scan to recent transcripts (classify parses whole files)."""
     reg_ok = _registry_ok()
     rows = []
+    continuing_labels = {}   # picker-upper transcript path -> label for the work it continues
     for pdir in (_all_project_dirs() if all_projects else [proj]):
         for f in _prior_files(pdir, current_sid=""):
             if all_projects and "subagents" in os.path.realpath(f).split(os.sep):
@@ -1325,6 +1927,19 @@ def _collect_rows(proj, all_projects=False, mtime_floor=None, include_headless=F
                 continue  # a LIVE session is not an interrupted one — unless its transcript
                 # ended in a terminal API error, which proves the session dead (kill wins)
             if info["interrupted"]:
+                pu = picked_up_by(f, pdir)
+                if pu:
+                    # v0.9.0: the session's work was already picked up. It is never offered
+                    # itself; when its picker-upper (marked / continued routes) is a
+                    # transcript in this project AND is itself interrupted, THAT one is
+                    # offered, labelled with what it continues (the newest context wins).
+                    by_sid, how = pu
+                    if how in ("marked", "continued"):
+                        hits = sorted(glob.glob(os.path.join(pdir, by_sid + "*.jsonl")))
+                        if hits and classify(hits[0])["interrupted"]:
+                            old = _session_title(f) or _norm(info["dangling"])[:60]
+                            continuing_labels.setdefault(hits[0], "continuing \"%s\"" % old)
+                    continue
                 extra: dict[str, object] = {"may_be_running": _maybe_running(f, reg_ok)}
                 if all_projects:
                     extra["project"] = os.path.basename(pdir)
@@ -1332,6 +1947,9 @@ def _collect_rows(proj, all_projects=False, mtime_floor=None, include_headless=F
                 info = dict(info, **extra)
                 rows.append((f, info))
     rows.sort(key=lambda fi: os.path.getmtime(fi[0]), reverse=True)
+    if continuing_labels:
+        rows = [(f, dict(info, continuing=continuing_labels[f])
+                 if f in continuing_labels else info) for f, info in rows]
     rec_path = None
     for f, info in rows:  # newest-first: first substantive interrupted is the pick
         if info["has_work"] and not info.get("may_be_running"):
@@ -1354,6 +1972,8 @@ def _render_row(f, info, rec_path):
         lines.append("                   · queued: \"%s\"" % (_norm(q)[:90]))
     if info.get("may_be_running"):
         lines.append("                   · may still be running (no live-session registry answered)")
+    if info.get("continuing"):
+        lines.append("                   · %s" % info["continuing"])
     if info.get("project"):
         title = info.get("title") or ""
         lines.append("                   · project %s%s" % (
@@ -1420,6 +2040,8 @@ def _row_json(f, info, rec_path):
             "title": info.get("title") or "",
             "dangling": _norm(info["dangling"]),
             "queued": [_norm(q) for q in queued_prompts(_records(f))],
+            "continuing": info.get("continuing"),
+            "picked_up_by": info.get("picked_up_by"),
             "recommended": f == rec_path}
 
 
@@ -1632,6 +2254,7 @@ def _run_tail(opts):
     info = classify(path)
     reg_live = session_live(sid)
     live = reg_live and not _terminal_kill(info)
+    pu = picked_up_by(path, os.path.dirname(path))
     queue_texts = {_norm(o.get("content") or "")[:60] for o in recs
                    if o.get("type") == "queue-operation"}
     queued = [{"text": _norm(q), "source": "queue-operation" if _norm(q)[:60] in queue_texts
@@ -1651,6 +2274,7 @@ def _run_tail(opts):
             "interrupted": info["interrupted"], "reason": info["reason"], "live": bool(live),
             "registry_live": bool(reg_live),
             "dangling": _norm(info["dangling"]), "queued": queued,
+            "picked_up_by": {"by": pu[0], "how": pu[1]} if pu else None,
             "unanswered_tool_use": unanswered, "reset_check": reset, "records": rows,
             "audit": audit}))
         return 0
@@ -1663,6 +2287,9 @@ def _run_tail(opts):
                "   LIVE session -- do not double-drive" if live else
                ("   registry process alive, but the transcript ended in a terminal API error"
                 " — the session is dead" if reg_live else ""))]
+    if pu:
+        out.append("picked up  by %s (%s) — its work continues there; not a resume candidate"
+                   % (pu[0], pu[1]))
     if info["dangling"]:
         out.append("dangling    \"%s\"" % _clip(info["dangling"], opts["chars"]))
     out.append("")
@@ -1694,128 +2321,6 @@ def _run_tail(opts):
         if audit["text"]:
             out.append(audit["text"])
     print("\n".join(out))
-    return 0
-
-
-def _cli(argv):
-    """The public `interrupted` command. Read-only throughout."""
-    try:
-        opts = _parse_cli(argv)
-    except _CliError as e:
-        sys.stderr.write("interrupted: %s\n" % e)
-        return 2
-
-    if opts["cmd"] == "help":
-        sys.stdout.write(CLI_USAGE)
-        return 0
-
-    if opts["cmd"] == "tail":
-        try:
-            return _run_tail(opts)
-        except _CliError as e:
-            sys.stderr.write("interrupted: %s\n" % e)
-            return 2
-
-    all_projects = opts["all_projects"]
-    mode_label = None
-    auto_proj = None
-    if opts.get("project") or opts.get("dir"):
-        mode_label = "project (explicit --project/--dir)"
-    elif all_projects:
-        mode_label = "all projects (--all-projects)"
-    else:
-        mode, auto_proj, label = _suggest_mode()
-        mode_label = "auto — " + label
-        if mode == "all":
-            all_projects = True
-    if all_projects:
-        root = _projects_root()
-        if os.environ.get("RESUME_INTERRUPTED_PROJECTS_ROOT") and not os.path.isdir(root):
-            sys.stderr.write("interrupted: RESUME_INTERRUPTED_PROJECTS_ROOT is set but %r is "
-                             "not a directory\n" % root)
-            return 2
-        try:
-            mtime_floor = _all_projects_mtime_floor()
-        except _CliError as e:
-            sys.stderr.write("interrupted: %s\n" % e)
-            return 2
-        rows, rec_path = _collect_rows(None, all_projects=True, mtime_floor=mtime_floor,
-                                       include_headless=opts["include_headless"])
-        proj = root
-    else:
-        proj = _resolve_project_dir(opts) if (opts.get("project") or opts.get("dir")) else auto_proj
-        if proj is None:  # unreachable in practice (mode "all" flips all_projects above); fail loud, never guess
-            sys.stderr.write("interrupted: could not resolve a project directory for this mode\n")
-            return 2
-        if not os.path.isdir(proj):
-            if opts["json"]:
-                print(json.dumps({"project_dir": proj, "total": 0, "items": [],
-                                  "error": "no such project transcript directory",
-                                  "mode": mode_label}))
-            else:
-                print("mode: %s" % mode_label)
-                print("No project transcript directory found (%s)." % proj)
-            return 0
-        rows, rec_path = _collect_rows(proj, include_headless=opts["include_headless"])
-
-    if opts["cmd"] == "recommended":
-        rec = [(f, i) for f, i in rows if f == rec_path]
-        if opts["json"]:
-            print(json.dumps({"project_dir": proj, "mode": mode_label,
-                              "recommended": _row_json(rec[0][0], rec[0][1], rec_path)
-                              if rec else None}))
-        else:
-            print("mode: %s" % mode_label)
-            if rec:
-                print(_render_row(rec[0][0], rec[0][1], rec_path))
-            else:
-                print("No interrupted session with substantive work across all project folders."
-                      if all_projects
-                      else "No interrupted session with substantive work in this project.")
-        return 0
-
-    if opts["json"]:
-        # Never paginated: the JSON contract is the complete set.
-        print(json.dumps({"project_dir": proj, "mode": mode_label, "total": len(rows),
-                          "items": [_row_json(f, i, rec_path) for f, i in rows]}))
-        return 0
-
-    if not rows:
-        print("mode: %s" % mode_label)
-        print("No interrupted sessions found across all project folders." if all_projects
-              else "No interrupted sessions found in this project.")
-        return 0
-
-    blocks = [_render_row(f, i, rec_path) for f, i in rows]
-    # The budget is a ceiling on the WHOLE output, so the fixed header, trailer and
-    # pagination footer are charged to it rather than being allowed to push a page
-    # over the edge.
-    budget = opts["max_chars"]
-    if budget:
-        budget = max(1, budget - (len(LIST_HEADER_CROSS if all_projects else LIST_HEADER)
-                                  + len(LIST_TRAILER) + FOOTER_RESERVE))
-    shown, start, has_more = _paginate(blocks, opts["limit"], budget, opts["page"])
-    if not shown:
-        print("Page %d is past the end (%d session(s) total)." % (opts["page"], len(rows)))
-        return 0
-
-    parts = ["mode: %s" % mode_label,
-             LIST_HEADER_CROSS if all_projects else LIST_HEADER]
-    parts.extend(shown)
-    if start or has_more:
-        parts.append("\n  Showing %d-%d of %d." % (start + 1, start + len(shown), len(rows)))
-        if has_more:
-            parts.append("  Next: %s" % _next_page_cmd(opts, opts["page"] + 1))
-    parts.append(LIST_TRAILER)
-    text = "\n".join(parts)
-    if opts["max_chars"] and len(text) > opts["max_chars"]:
-        # A page always carries at least one WHOLE session, so a budget too small to
-        # hold one session plus the fixed header cannot be honoured. Shipping the
-        # session and saying so beats both a silent overshoot and a session that no
-        # page could ever reach.
-        text += ("\n  (--max-chars %d is smaller than one session plus this header, "
-                 "so one session is shown anyway.)" % opts["max_chars"])
-    print(text)
     return 0
 
 
@@ -1896,19 +2401,29 @@ def _run_auto():
         if not os.path.isdir(proj):
             return
         path, info = _recommended(proj, sid)
+        idle = _resumed_idle_sessions(proj, sid)
         if not path:
-            # Full resume offer is suppressed (newest substantive session is clean, or there
-            # is none). Before going fully silent, check whether an earlier interrupted
-            # session within the recency window stranded real queued notes — surface those in
-            # a distinct, non-nagging way so actionable notes aren't lost to suppression.
+            # Full resume offer is suppressed (newest substantive session is clean, or every
+            # interrupted one was already picked up). Priority: the takeover-lineage notice
+            # (spec §5.2), then stranded queued notes, then the resumed-but-idle heads-up.
+            lin = _taken_over_session(proj, sid)
+            if lin:
+                _emit_lineage_taken_over(lin[0], lin[2], idle_notes=idle)
+                printed = True
+                return
             groups = _orphaned_queued_notes(proj, sid)
             if groups:
                 _emit_orphaned_queued_notes(groups)
                 printed = True
+                return
+            if idle:
+                _emit_idle_side_notes(idle)
+                printed = True
             return
         others = sum(1 for f in _prior_files(proj, sid)
                      if f != path and (lambda i: i["interrupted"] and not _headless(i))(classify(f)))
-        _emit_auto(path, info, others)
+        _emit_auto(path, info, others, idle_notes=idle,
+                   lineage=_lineage_of_successor(_sid_of(path)))
         printed = True
     finally:
         _signal_done(sid, printed)
