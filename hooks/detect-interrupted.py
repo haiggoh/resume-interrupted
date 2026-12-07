@@ -855,6 +855,13 @@ def _lineage_journal_root():
         d = os.path.expanduser(override)
         if not os.path.isdir(d):
             return None, "FA_TAKEOVER_DIR=%r is not a directory" % d
+        # FA_TAKEOVER_DIR is the TAKEOVER ROOT (producer semantics — free-agents'
+        # fa_lineage.journal_path writes <root>/lineage/<sid>.jsonl). Append lineage/
+        # under the override; a root without a lineage/ subdir still reads as a bare
+        # lineage dir, so neither shape silently reads nothing.
+        with_lineage = os.path.join(d, "lineage")
+        if os.path.isdir(with_lineage):
+            return with_lineage, ""
         return d, ""
     base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
     d = os.path.join(base, "free-agents", "takeovers", "lineage")
@@ -977,13 +984,16 @@ def idle_since(path, started_at_ms):
     return True
 
 
-def _resumed_idle_sessions(proj, current_sid=None):
+def _resumed_idle_sessions(proj, current_sid=None, mtime_floor=None):
     """Sessions killed by a terminal API error whose registry entry is a LATER process
     (a manual resume) and whose transcript shows no assistant work after that resume:
     the resumed-but-idle heads-up set. Information only — never candidates (the
-    picked-up suppression removes them from every offer surface)."""
+    picked-up suppression removes them from every offer surface). mtime_floor bounds
+    the cross-project scan the same way the list path bounds its rows."""
     out = []
     for f in _prior_files(proj, current_sid or ""):
+        if mtime_floor and os.path.getmtime(f) < mtime_floor:
+            continue
         info = classify(f)
         if not info["interrupted"] or _headless(info) or not _terminal_kill(info):
             continue
@@ -1023,6 +1033,25 @@ def _lineage_of_successor(sid):
     return None
 
 
+def _continuing_label(picker_path, proj):
+    """'continuing "<old title>"' when picker_path is itself the picker-upper of some
+    picked-up session in proj — the notice-path half of the plan's Candidates bullet
+    (the CLI list path builds the same label in _collect_rows)."""
+    try:
+        for f in _prior_files(proj, ""):
+            if f == picker_path:
+                continue
+            info = classify(f)
+            if not info["interrupted"] or _headless(info):
+                continue
+            pu = picked_up_by(f, proj)
+            if pu and pu[0] == _sid_of(picker_path) and pu[1] in ("marked", "continued"):
+                return "continuing \"%s\"" % (_session_title(f) or _norm(info["dangling"])[:60])
+    except Exception:
+        return None
+    return None
+
+
 def _taken_over_session(proj, current_sid=None):
     """The first (newest) interrupted, terminal-kill session that a takeover successor
     already picked up: (path, info, successor_sid), or None."""
@@ -1055,10 +1084,16 @@ def _find_continuation_by_uuid(proj, path):
     if not last_uuid:
         return None, None
 
-    this_mtime = os.path.getmtime(path)
+    try:
+        this_mtime = os.path.getmtime(path)
+    except OSError:
+        return None, None
     for f in _prior_files(proj, ""):
-        if os.path.getmtime(f) <= this_mtime:
-            continue
+        try:
+            if os.path.getmtime(f) <= this_mtime:
+                continue
+        except OSError:
+            continue  # a file deleted mid-scan is simply not a continuation
         try:
             with open(f, encoding="utf-8", errors="replace") as fh:
                 content = fh.read()
@@ -1172,6 +1207,7 @@ def _cli_list_surface(opts):
     all_projects = opts["all_projects"]
     mode_label = None
     auto_proj = None
+    mtime_floor = None
     if opts.get("project") or opts.get("dir"):
         mode_label = "project (explicit --project/--dir)"
     elif all_projects:
@@ -1192,8 +1228,8 @@ def _cli_list_surface(opts):
         except _CliError as e:
             sys.stderr.write("interrupted: %s\n" % e)
             return 2
-        rows, rec_path = _collect_rows(None, all_projects=True, mtime_floor=mtime_floor,
-                                       include_headless=opts["include_headless"])
+        rows, rec_path, picked_rows = _collect_rows(None, all_projects=True, mtime_floor=mtime_floor,
+                                                    include_headless=opts["include_headless"])
         proj = root
     else:
         proj = _resolve_project_dir(opts) if (opts.get("project") or opts.get("dir")) else auto_proj
@@ -1209,7 +1245,7 @@ def _cli_list_surface(opts):
                 print("mode: %s" % mode_label)
                 print("No project transcript directory found (%s)." % proj)
             return 0
-        rows, rec_path = _collect_rows(proj, include_headless=opts["include_headless"])
+        rows, rec_path, picked_rows = _collect_rows(proj, include_headless=opts["include_headless"])
 
     if opts["cmd"] == "recommended":
         rec = [(f, i) for f, i in rows if f == rec_path]
@@ -1228,15 +1264,19 @@ def _cli_list_surface(opts):
         return 0
 
     if opts["json"]:
-        # Never paginated: the JSON contract is the complete set.
+        # Never paginated: the JSON contract is the complete set — including the
+        # suppressed picked-up sessions, flagged with picked_up_by (the human
+        # surfaces suppress them; the machine contract reports the state).
         if all_projects:
             idle = []
             for pd in _all_project_dirs():
-                idle.extend(_resumed_idle_sessions(pd))
+                idle.extend(_resumed_idle_sessions(pd, mtime_floor=mtime_floor))
         else:
             idle = _resumed_idle_sessions(proj)
-        print(json.dumps({"project_dir": proj, "mode": mode_label, "total": len(rows),
-                          "items": [_row_json(f, i, rec_path) for f, i in rows],
+        merged = sorted(list(rows) + list(picked_rows),
+                        key=lambda fi: os.path.getmtime(fi[0]), reverse=True)
+        print(json.dumps({"project_dir": proj, "mode": mode_label, "total": len(merged),
+                          "items": [_row_json(f, i, rec_path) for f, i in merged],
                           "resumed_idle": [
                               {"session_id": r["session_id"], "title": r["title"] or "",
                                "resumed_at": datetime.datetime.fromtimestamp(
@@ -1478,7 +1518,7 @@ def _idle_note_lines(idle_notes):
     return out
 
 
-def _emit_auto(path, info, others, idle_notes=None, lineage=None):
+def _emit_auto(path, info, others, idle_notes=None, lineage=None, continuing=None):
     ts = _session_time_str(path)
     d = _quote(info["dangling"])
     queued = queued_prompts(_records(path))
@@ -1519,6 +1559,10 @@ def _emit_auto(path, info, others, idle_notes=None, lineage=None):
     # which defaults to emoji presentation on its own.
     rule = "━" * 46
     lines = [rule, "⚡️ INTERRUPTED SESSION — likely unfinished work", line, req]
+    if continuing:
+        # v0.9.0 final-review fix: the notice labels the offered picker-upper the same
+        # way the list rows do — it continues the work of the session it picked up.
+        lines.append("· %s" % continuing)
     if fresh and fresh["stale"]:
         lines.append("↻ A limit reset has passed since then — that limit is no longer current.")
     if queued:
@@ -1579,6 +1623,8 @@ def _emit_auto(path, info, others, idle_notes=None, lineage=None):
                    "; ".join("\"%s\"" % _quote(q, 120) for q in queued)))
     if idle_notes:
         ctx += " Also: " + " ".join(_idle_note_lines(idle_notes))
+    if continuing:
+        ctx += " (%s — the work of the earlier session continues in this one.)" % continuing
     if lineage:
         ctx += (" This session belongs to a takeover lineage (root %s, source %s): do not "
                 "assume it is the sole successor — its source may have been resumed or have "
@@ -1587,12 +1633,14 @@ def _emit_auto(path, info, others, idle_notes=None, lineage=None):
                       "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}}))
 
 
-def _emit_orphaned_queued_notes(groups):
+def _emit_orphaned_queued_notes(groups, idle_notes=None):
     """Lightweight surfacing (NOT the full resume banner) of queued notes stranded in
     dead-end probe sessions typed AFTER the last clean substantive session. Distinct wording
     so it never reads as "resume a task" — there's no task to resume, just unacknowledged
     notes typed while checking whether a down phase had cleared, worth capturing before
-    they're lost. `groups` is the list from _orphaned_queued_notes()."""
+    they're lost. `groups` is the list from _orphaned_queued_notes(). idle_notes (v0.9.0
+    final-review fix): resumed-but-idle sessions are folded in here too, so the side note
+    surfaces exactly once whatever notice wins the turn."""
     total = sum(len(notes) for _, _, notes in groups)
     rule = "─" * 46
     lines = [rule,
@@ -1603,6 +1651,8 @@ def _emit_orphaned_queued_notes(groups):
     for _, ts, notes in groups:
         for note in notes:
             lines.append("  · (%s) \"%s\"" % (ts, _quote(note, 90)))
+    for note in _idle_note_lines(idle_notes):
+        lines.append(note)
     lines += ["Ask me to help capture any of these as a follow-up, or say \"list interrupted\".", rule]
     banner = "\n".join(lines)
     flat = "; ".join("\"%s\" (%s)" % (_norm(n)[:120], ts)
@@ -1615,21 +1665,28 @@ def _emit_orphaned_queued_notes(groups):
            "anything — just surface these once and offer to help capture each as a "
            "follow-up/to-do so nothing actionable is dropped: %s"
            % (total, "s" if total != 1 else "", flat))
+    if idle_notes:
+        ctx += " Also: " + " ".join(_idle_note_lines(idle_notes))
     print(json.dumps({"systemMessage": banner,
                       "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}}))
 
 
-def _emit_lineage_taken_over(f, succ_sid, idle_notes=None):
-    """v0.9.0: the notice for a limit-killed session a takeover successor already picked
-    up (spec §5.2). Names the driver (alive|ended), offers checking it instead of
+def _emit_lineage_taken_over(f, succ_sid, idle_notes=None, reason="limit-kill"):
+    """v0.9.0: the notice for a terminal-killed session a takeover successor already
+    picked up (spec §5.2). Names the driver (alive|ended), offers checking it instead of
     resuming; before a reset it NEVER suggests resuming; after the reset it names
-    `fa-takeover takeback` as one option — suggestion wording throughout."""
+    `fa-takeover takeback` as one option — suggestion wording throughout. The cause is
+    the transcript's own reason, never an assumed limit (final-review fix)."""
     ts = _session_time_str(f)
     state = "alive" if session_live(succ_sid) else "ended"
+    cause = {"limit-kill": "was cut off by a usage/API limit mid-task",
+             "api-error": "was cut off by an API error",
+             "connection-drop": "lost its connection to the API mid-task"}.get(
+        reason, "was cut off by an API error mid-task")
     rule = "━" * 46
     lines = [rule,
              "⚡️ INTERRUPTED SESSION — taken over by a successor",
-             "Last session (%s) was cut off by a usage/API limit mid-task." % ts,
+             "Last session (%s) %s." % (ts, cause),
              "Taken over by %s — %s. Checking that session is likely the better move."
              % (succ_sid[:8], state)]
     fresh = limit_constraint_stale(f)
@@ -1639,10 +1696,10 @@ def _emit_lineage_taken_over(f, succ_sid, idle_notes=None):
     for note in _idle_note_lines(idle_notes):
         lines.append(note)
     lines.append(rule)
-    ctx = ("⚡️ resume-interrupted: your most recent substantive session (%s) was killed by a "
-           "usage/limit error and a takeover successor (%s, %s) took over its work. Do not "
-           "resume the killed session while the successor drives — look at the successor "
-           "instead." % (ts, succ_sid[:8], state))
+    ctx = ("⚡️ resume-interrupted: your most recent substantive session (%s) %s and a "
+           "takeover successor (%s, %s) took over its work. Do not resume the killed "
+           "session while the successor drives — look at the successor instead."
+           % (ts, cause, succ_sid[:8], state))
     if fresh and fresh["stale"]:
         ctx += (" A limit reset has passed since the kill (kill time %s UTC), so taking back "
                 "control with `fa-takeover takeback %s` is one option if the user wants it "
@@ -1912,6 +1969,7 @@ def _collect_rows(proj, all_projects=False, mtime_floor=None, include_headless=F
     cross-project scan to recent transcripts (classify parses whole files)."""
     reg_ok = _registry_ok()
     rows = []
+    picked_rows = []         # suppressed picked-up sessions, kept for the --json contract
     continuing_labels = {}   # picker-upper transcript path -> label for the work it continues
     for pdir in (_all_project_dirs() if all_projects else [proj]):
         for f in _prior_files(pdir, current_sid=""):
@@ -1929,11 +1987,18 @@ def _collect_rows(proj, all_projects=False, mtime_floor=None, include_headless=F
             if info["interrupted"]:
                 pu = picked_up_by(f, pdir)
                 if pu:
-                    # v0.9.0: the session's work was already picked up. It is never offered
-                    # itself; when its picker-upper (marked / continued routes) is a
-                    # transcript in this project AND is itself interrupted, THAT one is
-                    # offered, labelled with what it continues (the newest context wins).
+                    # v0.9.0: the session's work was already picked up. It is never OFFERED
+                    # (dropped from the text rows here); --json still reports it flagged
+                    # picked_up_by — the complete, never-paginated contract. When its
+                    # picker-upper (marked / continued routes) is a transcript in this
+                    # project AND is itself interrupted, THAT one is offered, labelled with
+                    # what it continues (the newest context wins).
                     by_sid, how = pu
+                    pk: dict[str, object] = dict(info, picked_up_by={"by": by_sid, "how": how})
+                    if all_projects:
+                        pk["project"] = os.path.basename(pdir)
+                        pk["title"] = _session_title(f)
+                    picked_rows.append((f, pk))
                     if how in ("marked", "continued"):
                         hits = sorted(glob.glob(os.path.join(pdir, by_sid + "*.jsonl")))
                         if hits and classify(hits[0])["interrupted"]:
@@ -1955,7 +2020,7 @@ def _collect_rows(proj, all_projects=False, mtime_floor=None, include_headless=F
         if info["has_work"] and not info.get("may_be_running"):
             rec_path = f
             break
-    return rows, rec_path
+    return rows, rec_path, picked_rows
 
 
 def _render_row(f, info, rec_path):
@@ -2408,12 +2473,13 @@ def _run_auto():
             # (spec §5.2), then stranded queued notes, then the resumed-but-idle heads-up.
             lin = _taken_over_session(proj, sid)
             if lin:
-                _emit_lineage_taken_over(lin[0], lin[2], idle_notes=idle)
+                _emit_lineage_taken_over(lin[0], lin[2], idle_notes=idle,
+                                         reason=lin[1]["reason"])
                 printed = True
                 return
             groups = _orphaned_queued_notes(proj, sid)
             if groups:
-                _emit_orphaned_queued_notes(groups)
+                _emit_orphaned_queued_notes(groups, idle_notes=idle)
                 printed = True
                 return
             if idle:
@@ -2423,7 +2489,8 @@ def _run_auto():
         others = sum(1 for f in _prior_files(proj, sid)
                      if f != path and (lambda i: i["interrupted"] and not _headless(i))(classify(f)))
         _emit_auto(path, info, others, idle_notes=idle,
-                   lineage=_lineage_of_successor(_sid_of(path)))
+                   lineage=_lineage_of_successor(_sid_of(path)),
+                   continuing=_continuing_label(path, proj))
         printed = True
     finally:
         _signal_done(sid, printed)

@@ -1557,7 +1557,13 @@ finally:
     detect.__dict__["_ps_start_matches"] = _real_ps
     _t10_reg("sidresumed-1111", _T10_NOW_MS)   # restore the resumed shape for the surface check
 doc = json.loads(launch(["list", "--dir", d, "--json"])[0])
-check(doc["total"] == 0, "test_resumed_after_kill_not_a_candidate: resumed session is not a --json row")
+flagged = [i for i in doc["items"] if i["session_id"] == "sidresumed-1111"]
+check(len(flagged) == 1 and flagged[0]["picked_up_by"] == {"by": "sidresumed-1111", "how": "resumed"},
+      "test_resumed_after_kill_not_a_candidate: --json reports it flagged picked_up_by (complete contract)")
+out_text = launch(["list", "--dir", d])[0]
+rec_text = launch(["recommended", "--dir", d])[0]
+check("do it" not in out_text and "No interrupted session" in rec_text,
+      "test_resumed_after_kill_not_a_candidate: suppressed from the text surfaces (list + recommended)")
 
 # --- test_resumed_idle_side_note_text_verbatim -----------------------------------------
 clear_reg()
@@ -1589,9 +1595,13 @@ banner = json.loads(out).get("systemMessage", "")
 check("has done nothing since" in banner and "ping?" in banner,
       "test_side_note_not_in_picker_rows: side note appears alongside the real candidate")
 doc = json.loads(launch(["list", "--dir", d, "--json"])[0])
-sids = [i["session_id"] for i in doc["items"]]
-check("sididle-4444" not in sids and "stalled-5555" in sids,
-      "test_side_note_not_in_picker_rows: resumed-idle excluded from rows, candidate kept")
+by_sid = {i["session_id"]: i for i in doc["items"]}
+check("stalled-5555" in by_sid and "sididle-4444" in by_sid,
+      "test_side_note_not_in_picker_rows: --json carries both (complete contract)")
+check(by_sid.get("sididle-4444", {}).get("picked_up_by") == {"by": "sididle-4444", "how": "resumed"},
+      "test_side_note_not_in_picker_rows: the resumed-idle session is flagged picked_up_by in --json")
+check("sididle-4444" not in launch(["list", "--dir", d])[0],
+      "test_side_note_not_in_picker_rows: still suppressed from the text list rows")
 check(bool(doc.get("resumed_idle")) and doc["resumed_idle"][0]["session_id"] == "sididle-4444",
       "test_side_note_not_in_picker_rows: --json carries resumed_idle")
 check("has done nothing since" not in launch(["list", "--dir", d])[0],
@@ -1603,7 +1613,9 @@ d = proj_with([("marked-6666.jsonl", KILL_TS, int(_T10_KILL_TS))])
 out, err, rc = launch(["mark-picked-up", "marked-6666", "--by", "picker-7777"])
 check(rc == 0 and "marked-6666" in out, "test_marked_session_suppressed: mark-picked-up writes the mark")
 doc = json.loads(launch(["list", "--dir", d, "--json"])[0])
-check(doc["total"] == 0, "test_marked_session_suppressed: a marked session is not offered")
+flagged = [i for i in doc["items"] if i["session_id"] == "marked-6666"]
+check(len(flagged) == 1 and flagged[0]["picked_up_by"] == {"by": "picker-7777", "how": "marked"},
+      "test_marked_session_suppressed: --json reports it flagged picked_up_by (complete contract)")
 out, _, rc = launch(["recommended", "--dir", d])
 check(rc == 0 and "No interrupted session" in out, "test_marked_session_suppressed: not recommended either")
 outj = json.loads(launch(["tail", "marked-6666", "--dir", d, "--no-audit", "--json"])[0])
@@ -1625,14 +1637,20 @@ with open(os.path.join(d, "marked-8888", "custom-title.json"), "w") as fh:
 out, _, rc = launch(["mark-picked-up", "marked-8888", "--by", "cont-9999"])
 check(rc == 0, "test_marked_but_picker_interrupted_offers_picker_continuing: mark written")
 doc = json.loads(launch(["list", "--dir", d, "--json"])[0])
-sids = [i["session_id"] for i in doc["items"]]
-check("marked-8888" not in sids and "cont-9999" in sids,
-      "test_marked_but_picker_interrupted_offers_picker_continuing: old suppressed, picker kept")
+by_sid5 = {i["session_id"]: i for i in doc["items"]}
+check(by_sid5.get("marked-8888", {}).get("picked_up_by") == {"by": "cont-9999", "how": "marked"}
+      and "cont-9999" in by_sid5,
+      "test_marked_but_picker_interrupted_offers_picker_continuing: old flagged in --json, picker kept")
 check("continuing" in launch(["list", "--dir", d])[0] and "Old work item" in launch(["list", "--dir", d])[0],
       "test_marked_but_picker_interrupted_offers_picker_continuing: picker row labelled 'continuing <old title>'")
 out, _, _ = launch(["recommended", "--dir", d])
 check("ping?" in out and "continuing" in out,
       "test_marked_but_picker_interrupted_offers_picker_continuing: `recommended` picks the picker-upper")
+out = run([], stdin=json.dumps({"transcript_path": os.path.join(d, "NEW.jsonl"),
+                                "session_id": "NEW", "source": "startup"}))
+banner = json.loads(out).get("systemMessage", "")
+check('continuing "Old work item"' in banner,
+      "test_marked_but_picker_interrupted_offers_picker_continuing: the HOOK notice labels the picker-upper too")
 
 # --- test_forked_continuation_detected_by_uuid -------------------------------------------
 clear_reg()
@@ -1647,8 +1665,10 @@ os.utime(d2path, (time.time() - 60, time.time() - 60))   # newer than the old tr
 check(detect.picked_up_by(os.path.join(d, "oldfork-1010.jsonl"), d, REG) == ("forksid-1111", "continued"),
       "test_forked_continuation_detected_by_uuid: a newer transcript sharing the last uuid -> continued")
 doc = json.loads(launch(["list", "--dir", d, "--json"])[0])
-check("oldfork-1010" not in [i["session_id"] for i in doc["items"]],
-      "test_forked_continuation_detected_by_uuid: the forked-away original is not offered")
+flagged6 = [i for i in doc["items"] if i["session_id"] == "oldfork-1010"]
+check(len(flagged6) == 1 and flagged6[0]["picked_up_by"] == {"by": "forksid-1111", "how": "continued"}
+      and "oldfork-1010" not in launch(["list", "--dir", d])[0],
+      "test_forked_continuation_detected_by_uuid: flagged in --json, suppressed from the text rows")
 
 # --- test_takeover_journal_counts_as_picked_up --------------------------------------------
 clear_reg()
@@ -1660,7 +1680,9 @@ d = proj_with([("takesrc-1313.jsonl", KILL_TS, int(_T10_KILL_TS))])
 check(detect.picked_up_by(os.path.join(d, "takesrc-1313.jsonl"), d, REG) == ("succ-1414", "takeover"),
       "test_takeover_journal_counts_as_picked_up: journal wall+launch -> taken over by the successor")
 doc = json.loads(launch(["list", "--dir", d, "--json"])[0])
-check(doc["total"] == 0, "test_takeover_journal_counts_as_picked_up: a taken-over source is not offered")
+flagged = [i for i in doc["items"] if i["session_id"] == "takesrc-1313"]
+check(len(flagged) == 1 and flagged[0]["picked_up_by"] == {"by": "succ-1414", "how": "takeover"},
+      "test_takeover_journal_counts_as_picked_up: --json reports it flagged picked_up_by")
 
 # --- test_journal_absent_falls_back --------------------------------------------------------
 os.environ.pop("FA_TAKEOVER_DIR", None)
@@ -1833,6 +1855,72 @@ check(detect.resumed_after_kill("sidresumed-1111", _T10_KILL_DT, REG) is False,
 out, err, rc = launch(["mark-picked-up", "some-sid"])
 check(rc == 2 and "--by" in err,
       "M5: mark-picked-up without --by is a loud usage error, exit 2")
+
+# --- Final-review fix pass (2026-12-07): each check RED before its fix ----------------------
+print("\n== Task 10 FR: final-review findings ==")
+
+# (FR-1) FA_TAKEOVER_DIR means the TAKEOVER ROOT (producer semantics — free-agents
+# fa_lineage.journal_path writes <root>/lineage/<sid>.jsonl). The reader appends
+# lineage/ under the override; a bare lineage dir still works as a fallback.
+clear_reg()
+jd_root = tempfile.mkdtemp()
+os.makedirs(os.path.join(jd_root, "lineage"))
+os.environ["FA_TAKEOVER_DIR"] = jd_root
+with open(os.path.join(jd_root, "lineage", "rootQ-3636.jsonl"), "w") as fh:
+    fh.write(json.dumps({"kind": "wall", "sid": "prod-3737", "ts": _isots(_T10_KILL_TS)}) + "\n")
+    fh.write(json.dumps({"kind": "launch", "tk": "tkQ", "successor": "psucc-3838",
+                         "route": "terminal"}) + "\n")
+d = proj_with([("prod-3737.jsonl", KILL_TS, int(_T10_KILL_TS))])
+check(detect.picked_up_by(os.path.join(d, "prod-3737.jsonl"), d, REG) == ("psucc-3838", "takeover"),
+      "FR: FA_TAKEOVER_DIR is the takeover ROOT — <root>/lineage/*.jsonl is read (producer shape)")
+
+# (FR-3-setup asserted in test_marked_but_picker_interrupted...: the HOOK label check above)
+
+# (FR-4) the side note appears even when the orphaned-queued-notes notice wins
+# (Review Focus 5: MUST appear ONCE — never zero surfacings).
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+os.environ["FA_TAKEOVER_DIR"] = os.path.join(tempfile.mkdtemp(), "absent")
+d = proj_with([("clean-3939.jsonl", CLEAN, int(_T10_KILL_TS - 3600)),
+               ("probe-4040.jsonl", PROBE_WITH_NOTE, int(_T10_KILL_TS - 1800)),
+               ("sididle-4142.jsonl", KILL_TS, int(_T10_KILL_TS - 7200))])
+_t10_reg("sididle-4142", _T10_NOW_MS)
+out = run([], stdin=json.dumps({"transcript_path": os.path.join(d, "NEW.jsonl"),
+                                "session_id": "NEW", "source": "startup"}))
+banner = json.loads(out).get("systemMessage", "")
+check("QUEUED NOTES" in banner and "manually fixed a bug" in banner,
+      "FR: the orphaned-queued-notes notice still fires")
+check("has done nothing since" in banner,
+      "FR: the side note is folded into the orphaned-notice turn (never zero surfacings)")
+
+# (FR-5) the lineage notice names the REAL cause (reason-aware, not an assumed limit).
+clear_reg()
+_t10_journal("rootC-4646", [{"kind": "wall", "sid": "cdsrc-4747", "ts": _isots(_T10_KILL_TS)},
+                            {"kind": "launch", "tk": "tkC", "successor": "cdsucc-4848",
+                             "route": "terminal"}])
+DROP_TS = [dict(U("do it"), timestamp=_isots(_T10_KILL_TS - 60)),
+           dict(A("working"), timestamp=_isots(_T10_KILL_TS)),
+           dict(AS_(DROP), timestamp=_isots(_T10_KILL_TS)),
+           dict(LP("do it"), timestamp=_isots(_T10_KILL_TS))]
+d = proj_with([("cdsrc-4747.jsonl", DROP_TS, int(_T10_KILL_TS))])
+out = run([], stdin=json.dumps({"transcript_path": os.path.join(d, "NEW.jsonl"),
+                                "session_id": "NEW", "source": "startup"}))
+banner = json.loads(out).get("systemMessage", "")
+check("lost its connection" in banner and "usage/API limit" not in banner,
+      "FR: the lineage notice names the real cause (connection-drop, not assumed limit)")
+
+# (FR-8) the continued route sits BELOW marked in the declared order.
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+d = proj_with([("cm-4343.jsonl", KILL_TS, int(_T10_KILL_TS - 1800))])
+fork = os.path.join(d, "cmfork-4444.jsonl")
+with open(fork, "w") as fh:
+    fh.write(json.dumps(dict(U("x"), uuid="u-old-3")) + "\n")
+os.utime(fork, (time.time() - 30, time.time() - 30))
+out, _, rc = launch(["mark-picked-up", "cm-4343", "--by", "cmmark-4545"])
+check(rc == 0 and detect.picked_up_by(os.path.join(d, "cm-4343.jsonl"), d, REG)
+      == ("cmmark-4545", "marked"),
+      "FR: the marks file outranks the uuid-continuation (marked before continued)")
 
 # --- --help pins the new surface ------------------------------------------------------------
 check("mark-picked-up" in launch(["--help"])[0], "--help documents mark-picked-up")
