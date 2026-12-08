@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.9.1] — 2026-12-08
+
+### Fixed — crash-proofing and contract hardening from the post-release review
+
+- A picked-up marks file whose values are not objects no longer crashes the CLI
+  (`mark-picked-up` output or any list/hook run); corrupt entries fail open.
+- Lineage-journal lines that are valid JSON but not objects are skipped like
+  unparseable lines — valid `wall`/`launch` events around them still bind.
+- `idle_since` tolerates records with `"message": null`.
+- A `--by` session id containing glob metacharacters is matched literally (and the
+  exact `<id>.jsonl` is preferred over a prefix glob).
+- The "N other unanswered prompts" hint no longer counts picked-up sessions.
+- An invalid `FA_TAKEOVER_DIR` / `RESUME_INTERRUPTED_STATE_DIR` override now warns
+  once on stderr instead of being silently skipped.
+- `getmtime` on files deleted mid-scan can no longer crash the list/hook paths.
+- `picked_up_by` results are cached per (path, mtime) within a process, removing the
+  per-row transcript re-reads on large project folders.
+- Docs: the module docstring no longer claims unqualified read-only.
+- Tests: the suite always overrides the takeover/state env vars (a live value could
+  previously leak in), and the 0.8.4 liveness check uses a real process start time
+  instead of a wall-clock timestamp (flake at the ps-tolerance boundary).
+
 ## [0.9.0] — 2026-12-07
 
 ### Added — never offer a session whose work was already picked up
