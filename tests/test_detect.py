@@ -20,10 +20,13 @@ passed = 0
 failed = 0
 
 # Task 10 (v0.9.0) isolation: the detector now reads the free-agents lineage journals and
-# the picked-up marks state. Tests never touch the LIVE roots (plan Do-not 3): default
-# both to tmp dirs unless a section sets its own.
-os.environ.setdefault("FA_TAKEOVER_DIR", tempfile.mkdtemp())
-os.environ.setdefault("RESUME_INTERRUPTED_STATE_DIR", tempfile.mkdtemp())
+# the picked-up marks state. Tests never touch the LIVE roots (plan Do-not 3): ALWAYS
+# override both (setdefault would silently inherit a live value from the environment),
+# restoring the originals at the end of this file.
+_T_SAVE_FA = os.environ.pop("FA_TAKEOVER_DIR", None)
+_T_SAVE_STATE = os.environ.pop("RESUME_INTERRUPTED_STATE_DIR", None)
+os.environ["FA_TAKEOVER_DIR"] = tempfile.mkdtemp()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
 
 
 def check(cond, label):
@@ -1334,7 +1337,7 @@ _corpse_iso = _dt.datetime.fromtimestamp(_corpse_kill, UTC).strftime("%Y-%m-%dT%
 KILL_CORPSE = [dict(r, timestamp=_corpse_iso) for r in KILL]
 d = proj_with([("killed.jsonl", KILL_CORPSE, int(_corpse_kill))])
 reg_entry("k.json", {"pid": _helper.pid, "sessionId": "killed", "startedAt": _corpse_start_ms})
-try:
+if True:  # helper-process corpse block (helper terminates after the stalled check below)
     out, _, _ = launch(["list", "--dir", d])
     check("limit-kill" in out and "RECOMMENDED" in out,
           "terminal limit-kill with a LIVE registry pid is still listed and recommended")
@@ -1348,14 +1351,15 @@ try:
     j = json.loads(out)
     check(j["live"] is False and j["registry_live"] is True,
           "tail --json: live=false but registry_live=true on a killed session")
-finally:
-    _helper.terminate()
+# The helper stays alive through the stalled check below — its REAL ps start is the
+# startedAt, so the check cannot flake on the 120 s wall-clock tolerance.
 # Guard: an ambiguous tail + live pid is STILL excluded — the registry yields only to an (E) death.
 d2 = proj_with([("stalled.jsonl", STALL, NOW - HOUR)])
-reg_entry("s.json", {"pid": MY_PID, "sessionId": "stalled", "startedAt": time.time() * 1000})
+reg_entry("s.json", {"pid": _helper.pid, "sessionId": "stalled", "startedAt": _corpse_start_ms})
 out, _, _ = launch(["list", "--dir", d2])
 check("stalled" not in out, "stalled tail + live pid is still NOT a candidate (registry wins on ambiguous tails)")
 clear_reg()
+_helper.terminate()
 
 print("\n== v0.8.4: recency wins among actually-interrupted sessions ==")
 d3 = proj_with([("old-kill.jsonl", KILL, NOW - 5 * HOUR),
@@ -1935,6 +1939,89 @@ for k, v in (("XDG_STATE_HOME", _T10_XDG), ("RESUME_INTERRUPTED_STATE_DIR", _T10
         os.environ.pop(k, None)
     else:
         os.environ[k] = v
+for k, v in (("FA_TAKEOVER_DIR", _T_SAVE_FA), ("RESUME_INTERRUPTED_STATE_DIR", _T_SAVE_STATE)):
+    if v is None:
+        os.environ.pop(k, None)
+    else:
+        os.environ[k] = v
+
+# ==============================================================================
+# 0.9.1 hardening — the /code-review max candidate claims, verified inline by the
+# integrator after every paid verify-agent stalled on the exhausted budget.
+# Each check is RED before its fix.
+# ==============================================================================
+print("\n== 0.9.1 hardening: crash-proofing and contract fixes ==")
+
+# (a) a marks file whose VALUES are not dicts must not crash the CLI
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+with open(os.path.join(os.environ["RESUME_INTERRUPTED_STATE_DIR"], "picked-up.json"), "w") as fh:
+    json.dump({"badval": "just-a-string", "badlist": [1, 2]}, fh)
+d = proj_with([("crashy-5050.jsonl", KILL_TS, int(_T10_KILL_TS))])
+out, err, rc = launch(["list", "--dir", d])
+check(rc == 0 and "RECOMMENDED" in out,
+      "hardening: marks values that are not dicts fail open, never crash the CLI")
+
+# (b) a journal line that is valid JSON but not an object must not crash the readers
+jd = _t10_journal("rootJ-5151", [])
+with open(os.path.join(jd, "rootJ-5151.jsonl"), "a") as fh:
+    fh.write(json.dumps([1, 2]) + "\n")
+    fh.write(json.dumps("string-line") + "\n")
+    fh.write(json.dumps({"kind": "wall", "sid": "jobj-5252", "ts": _isots(_T10_KILL_TS)}) + "\n")
+    fh.write(json.dumps({"kind": "launch", "tk": "t", "successor": "jsucc-5353",
+                         "route": "terminal"}) + "\n")
+d = proj_with([("jobj-5252.jsonl", KILL_TS, int(_T10_KILL_TS))])
+check(detect.picked_up_by(os.path.join(d, "jobj-5252.jsonl"), d, REG) == ("jsucc-5353", "takeover"),
+      "hardening: valid-JSON non-object journal lines are skipped; dict events still bind")
+
+# (c) idle_since must tolerate a record whose message is null
+p = session([dict(U("go")), {"type": "assistant", "message": None},
+             dict(AS_(KILL429, 429))])
+try:
+    r = detect.idle_since(p, _T10_NOW_MS)
+    check(r is True, "hardening: idle_since tolerates a null message record (no raise)")
+except AttributeError:
+    check(False, "hardening: idle_since raised on a null message record")
+
+# (d) a by_sid containing glob metacharacters must match literally
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+d = proj_with([("globold-5454.jsonl", KILL_TS, int(_T10_KILL_TS - 1800))])
+with open(os.path.join(d, "weird[1].jsonl"), "w") as fh:
+    for r in STALL:
+        fh.write(json.dumps(r) + "\n")
+os.utime(os.path.join(d, "weird[1].jsonl"), (time.time() - 30, time.time() - 30))
+out, err, rc = launch(["mark-picked-up", "globold-5454", "--by", "weird[1]"])
+check(rc == 0, "hardening: mark-picked-up accepts a by_sid with glob metacharacters")
+out, _, _ = launch(["list", "--dir", d])
+check("continuing" in out,
+      "hardening: the picker-upper row still gets its continuing label (glob-escaped lookup)")
+
+# (e) the "N other unanswered prompts" count must exclude picked-up sessions
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+d = proj_with([("cand-5656.jsonl", STALL, int(_T10_KILL_TS - 30)),
+               ("markedold-5757.jsonl", KILL_TS, int(_T10_KILL_TS))])
+out, _, rc = launch(["mark-picked-up", "markedold-5757", "--by", "cand-5656"])
+out = run([], stdin=json.dumps({"transcript_path": os.path.join(d, "NEW.jsonl"),
+                                "session_id": "NEW", "source": "startup"}))
+o = json.loads(out)
+banner = o.get("systemMessage", "")
+ctx = o.get("hookSpecificOutput", {}).get("additionalContext", "")
+check("other unanswered" not in banner and "other unanswered" not in ctx,
+      "hardening: picked-up sessions are excluded from the 'N other' count (banner AND context)")
+
+# (f) an invalid FA_TAKEOVER_DIR must warn on stderr, never silently skip
+os.environ["FA_TAKEOVER_DIR"] = os.path.join(tempfile.mkdtemp(), "nope")
+d = proj_with([("warn-5858.jsonl", KILL_TS, int(_T10_KILL_TS))])
+out, err, rc = launch(["list", "--dir", d])
+check("FA_TAKEOVER_DIR" in err,
+      "hardening: an invalid FA_TAKEOVER_DIR override warns on stderr (never silent)")
+
+# (g) the module docstring no longer claims unqualified read-only
+_src = open(SCRIPT).read()
+check("Read-only throughout" not in _src.split('"""')[1],
+      "hardening: the module docstring no longer claims unqualified read-only")
+check("Read-only except `mark-picked-up`" in _src,
+      "hardening: CLI_USAGE states the one writable exception")
 
 print("\n%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)

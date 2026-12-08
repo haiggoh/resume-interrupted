@@ -17,7 +17,8 @@ Two modes:
       prints just the one pick. --project does Claude Code's transcript-directory
       encoding for you; --dir takes an already-encoded directory. --limit/--page/
       --max-chars page the output by item count AND character budget; --json is the
-      complete, never-paginated contract. Read-only throughout.
+      complete, never-paginated contract. Read-only except `mark-picked-up` (the one
+      writable path: the picked-up marks file).
 
       The split between the two modes is exactly "does argv carry anything": the hook
       is invoked with NO arguments, so an empty argv always stays hook mode. That is
@@ -119,6 +120,19 @@ RESET_PROPAGATION_MIN = int(os.environ.get("RESUME_INTERRUPTED_RESET_PROPAGATION
 MAYBE_RUNNING_S = 600                 # no registry answered: a session written this recently MAY be alive
 START_MATCH_TOLERANCE_MS = 120_000    # ps-elapsed vs startedAt slack (clock rounding, ps sampling)
 _registry_warned = {"done": False}
+_journal_warned = {"done": False}
+_state_warned = {"done": False}
+
+
+def _warn_once(flag, msg):
+    """stderr, once per process — an invalid override must never be silently skipped."""
+    if flag["done"]:
+        return
+    try:
+        sys.stderr.write("resume-interrupted: %s\n" % msg)
+    except Exception:
+        pass
+    flag["done"] = True
 
 # A terminal error turn in the transcript is positive evidence the SESSION is dead, and it
 # OUTRANKS the registry: a budget kill ends the API session while the launcher process can
@@ -151,6 +165,14 @@ def _registry_dir():
 def _registry_ok():
     d, err = _registry_dir()
     return (not err) and os.path.isdir(d)
+
+
+def _safe_mtime(path):
+    """getmtime that cannot raise — a file deleted mid-scan sorts as oldest, never crashes."""
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0.0
 
 
 def _pid_alive(pid):
@@ -784,6 +806,9 @@ def _state_dir(create=False):
     if d:
         d = os.path.expanduser(d)
         if not os.path.isdir(d):
+            _warn_once(_state_warned,
+                       "RESUME_INTERRUPTED_STATE_DIR=%r is not a directory — the picked-up "
+                       "marks are treated as absent for this run" % d)
             return "", ("RESUME_INTERRUPTED_STATE_DIR=%r is not a directory" % d)
         return d, ""
     base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
@@ -854,6 +879,9 @@ def _lineage_journal_root():
     if override:
         d = os.path.expanduser(override)
         if not os.path.isdir(d):
+            _warn_once(_journal_warned,
+                       "FA_TAKEOVER_DIR=%r is not a directory — the lineage journal is "
+                       "skipped for this run" % d)
             return None, "FA_TAKEOVER_DIR=%r is not a directory" % d
         # FA_TAKEOVER_DIR is the TAKEOVER ROOT (producer semantics — free-agents'
         # fa_lineage.journal_path writes <root>/lineage/<sid>.jsonl). Append lineage/
@@ -881,9 +909,11 @@ def _read_lineage_journal(root, root_sid):
                 if not line:
                     continue
                 try:
-                    out.append(json.loads(line))
+                    ev = json.loads(line)
                 except Exception:
-                    pass
+                    continue
+                if isinstance(ev, dict):
+                    out.append(ev)   # a valid-JSON non-object line is not an event
     except Exception:
         pass
     return out
@@ -973,7 +1003,7 @@ def idle_since(path, started_at_ms):
     """
     recs = _records(path)
     for rec in recs:
-        m = rec.get("message", {})
+        m = rec.get("message") or {}   # a record may carry "message": null
         if m.get("role") != "assistant":
             continue
         ts = _parse_iso_utc(rec.get("timestamp"))
@@ -992,7 +1022,7 @@ def _resumed_idle_sessions(proj, current_sid=None, mtime_floor=None):
     the cross-project scan the same way the list path bounds its rows."""
     out = []
     for f in _prior_files(proj, current_sid or ""):
-        if mtime_floor and os.path.getmtime(f) < mtime_floor:
+        if mtime_floor and _safe_mtime(f) < mtime_floor:
             continue
         info = classify(f)
         if not info["interrupted"] or _headless(info) or not _terminal_kill(info):
@@ -1104,7 +1134,21 @@ def _find_continuation_by_uuid(proj, path):
     return None, None
 
 
+_PICKED_UP_CACHE = {}
+
+
 def picked_up_by(path, proj_dir, registry_dir=None):
+    """Cached per (path, mtime) within a process — the hook/list paths call this per
+    row, and each call re-classifies the transcript (O(rows) reads without this)."""
+    ck = (path, _safe_mtime(path))
+    if ck in _PICKED_UP_CACHE:
+        return _PICKED_UP_CACHE[ck]
+    r = _picked_up_by_uncached(path, proj_dir, registry_dir)
+    _PICKED_UP_CACHE[ck] = r
+    return r
+
+
+def _picked_up_by_uncached(path, proj_dir, registry_dir=None):
     """Return (by_sid, how) where how in {'resumed', 'marked', 'continued', 'takeover'}.
 
     Checked in order:
@@ -1125,8 +1169,8 @@ def picked_up_by(path, proj_dir, registry_dir=None):
 
     # 2. marks file
     marks = _read_marks()
-    if sid in marks:
-        entry = marks[sid]
+    entry = marks.get(sid)
+    if isinstance(entry, dict):   # a non-dict mark value is corruption, not a pickup
         by_sid = entry.get("by")
         if by_sid:
             return (by_sid, "marked")
@@ -1274,7 +1318,7 @@ def _cli_list_surface(opts):
         else:
             idle = _resumed_idle_sessions(proj)
         merged = sorted(list(rows) + list(picked_rows),
-                        key=lambda fi: os.path.getmtime(fi[0]), reverse=True)
+                        key=lambda fi: _safe_mtime(fi[0]), reverse=True)
         print(json.dumps({"project_dir": proj, "mode": mode_label, "total": len(merged),
                           "items": [_row_json(f, i, rec_path) for f, i in merged],
                           "resumed_idle": [
@@ -1976,7 +2020,7 @@ def _collect_rows(proj, all_projects=False, mtime_floor=None, include_headless=F
             if all_projects and "subagents" in os.path.realpath(f).split(os.sep):
                 continue  # defense in depth: a subagent transcript, including one whose
             # SYMLINK sits at project level (the link path itself names no subagents part)
-            if mtime_floor and os.path.getmtime(f) < mtime_floor:
+            if mtime_floor and _safe_mtime(f) < mtime_floor:
                 continue  # outside the recency window — not a recovery target
             info = classify(f)
             if not include_headless and _headless(info):
@@ -2000,7 +2044,10 @@ def _collect_rows(proj, all_projects=False, mtime_floor=None, include_headless=F
                         pk["title"] = _session_title(f)
                     picked_rows.append((f, pk))
                     if how in ("marked", "continued"):
-                        hits = sorted(glob.glob(os.path.join(pdir, by_sid + "*.jsonl")))
+                        exact = os.path.join(pdir, by_sid + ".jsonl")
+                        hits = ([exact] if os.path.isfile(exact) else []) + sorted(
+                            h for h in glob.glob(os.path.join(pdir, glob.escape(by_sid) + "*.jsonl"))
+                            if h != exact)
                         if hits and classify(hits[0])["interrupted"]:
                             old = _session_title(f) or _norm(info["dangling"])[:60]
                             continuing_labels.setdefault(hits[0], "continuing \"%s\"" % old)
@@ -2487,7 +2534,8 @@ def _run_auto():
                 printed = True
             return
         others = sum(1 for f in _prior_files(proj, sid)
-                     if f != path and (lambda i: i["interrupted"] and not _headless(i))(classify(f)))
+                     if f != path and (lambda i: i["interrupted"] and not _headless(i))(classify(f))
+                     and not picked_up_by(f, proj))
         _emit_auto(path, info, others, idle_notes=idle,
                    lineage=_lineage_of_successor(_sid_of(path)),
                    continuing=_continuing_label(path, proj))
