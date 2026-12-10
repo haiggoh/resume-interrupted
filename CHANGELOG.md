@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.10.0] — 2026-12-10 — obs 0188 + 0224: tail #N=1-based line + uuid + --full/--record lossless; no-arg shim/hook contract pinned
+
+### Added — the `interrupted tail` view is now addressable and lossless
+
+- obs 0188: `#N` in the tail is now the **1-based JSONL line number** (stated in the header), every row carries its record `uuid`, `--full` untruncates all text, and `--record <N|uuid>` prints one full raw record. The `--json` form carries the same uuid + line index, so the parseable form leads back to the lossless source. SKILL.md documents `--record`/`--full`.
+- obs 0224: the no-argument contract is pinned through the REAL PATH shim (bare `interrupted` = CLI `--list`) and the installed hook file (no args + hook JSON on stdin = hook mode) in `tests/test_shortcuts.py`; SKILL.md notes that dogfooding a release must drive CLI scenarios through the shim and hook scenarios through the installed hook file, asserting the installed version.
+- Tests: 10 new checks in `tests/test_detect.py` + the shim/hook pin in `tests/test_shortcuts.py`. Mutants RED-checked (0-based index / no uuid, no --full, no --record). Gates: detect 372/372, shortcuts PASS, portable 8/8.
+- Pre-existing debt, untouched: SKILL.md body is 3966 words, over the 1500 SKILL-BUDGET (was already 3964 before this change).
+
 ## [0.9.1] — 2026-12-08
 
 ### Fixed — crash-proofing and contract hardening from the post-release review

@@ -1383,7 +1383,7 @@ def _parse_cli(argv):
     subcommands = ("list", "recommended", "tail", "help", "mark-picked-up")
     valued = {"--project": "project", "--dir": "dir", "--limit": "limit",
               "--page": "page", "--max-chars": "max_chars",
-              "--records": "records", "--chars": "chars", "--by": "by"}
+              "--records": "records", "--chars": "chars", "--by": "by", "--record": "record"}
     floors = {"page": 1, "records": 1, "chars": 20}
     while args:
         a = args.pop(0)
@@ -1403,6 +1403,8 @@ def _parse_cli(argv):
             opts[key] = v
         elif a == "--no-audit":
             opts["no_audit"] = True
+        elif a == "--full":
+            opts["full"] = True
         elif a == "--include-headless":
             opts["include_headless"] = True
         elif a in subcommands and opts["cmd"] is None:
@@ -1926,6 +1928,8 @@ Options and the subcommand may come in any order:
 Options:
   --records N      tail: how many trailing conversational records to show (default %d).
   --chars N        tail: clip each record's text to N characters (default %d).
+  --full           tail: do not clip — the lossless view.
+  --record N|UUID  tail: print ONE full raw record and exit (#N = 1-based JSONL line).
   --no-audit       tail: skip the audit-loose-ends digest even when it is installed.
   --include-headless
                    list/recommended: also show headless (sdk-cli) transcripts. They are
@@ -2214,7 +2218,8 @@ def _condense_record(idx, rec, n):
                     b.get("tool_use_id") or "?", flag, _result_text(b.get("content"))), n))
     if not parts:
         return None
-    return {"index": idx, "role": role, "error_turn": bool(rec.get("isApiErrorMessage")),
+    return {"index": idx + 1, "uuid": rec.get("uuid"),   # obs 0188: #N = 1-based JSONL line
+            "role": role, "error_turn": bool(rec.get("isApiErrorMessage")),
             "parts": parts}
 
 
@@ -2357,11 +2362,34 @@ def _reset_check(path, recs, reason):
     return {"applies": reason == "limit-kill", "known": True, "stale": fresh["stale"], "text": verdict}
 
 
+def _print_full_record(recs, key):
+    """obs 0188: expand one tail row to its full raw record — by #N (1-based JSONL line)
+    or by record uuid — so the condensed view never forces a hand-rolled search."""
+    hit = None
+    if key.isdigit():
+        n = int(key)
+        if 1 <= n <= len(recs):
+            hit = recs[n - 1]
+    else:
+        for r in recs:
+            if r.get("uuid") == key:
+                hit = r
+                break
+    if hit is None:
+        raise _CliError("no record %r (use #N = 1-based JSONL line, or a record uuid)" % key)
+    print(json.dumps(hit, ensure_ascii=False))
+    return 0
+
+
 def _run_tail(opts):
     path = _resolve_tail_target(opts)
     recs = _records(path)
     if not recs:
         raise _CliError("%s has no readable records" % path)
+    if opts.get("full"):
+        opts["chars"] = 10 ** 9   # obs 0188: --full is lossless — no clipping anywhere
+    if opts.get("record") is not None:
+        return _print_full_record(recs, opts["record"])
     sid = _sid_of(path)
     info = classify(path)
     reg_live = session_live(sid)
@@ -2406,6 +2434,8 @@ def _run_tail(opts):
         out.append("dangling    \"%s\"" % _clip(info["dangling"], opts["chars"]))
     out.append("")
     out.append("Last %d conversational record(s):" % len(rows))
+    out.append("  (#N = 1-based JSONL line number; --record N|UUID prints that full raw record; "
+               "--full untruncates)")
     for r in rows:
         tag = "%s%s" % (r["role"], " [API ERROR]" if r["error_turn"] else "")
         for k, p in enumerate(r["parts"]):

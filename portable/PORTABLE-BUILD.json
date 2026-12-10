@@ -64,14 +64,14 @@
     }
   ],
   "files": {
-    ".claude-plugin/plugin.json": "09877ca759f12c39119344345c040fb03709006470f896d3ebc5bccac00d685d",
-    "hooks/detect-interrupted.py": "77205b11480d1b1011f5f5512fe0a31724ed94d34872f89543ac433d975b2770",
+    ".claude-plugin/plugin.json": "8b10eff00bdabd61ab8c356f8d81a8f80ef29bf258f5a929102ccfa90d404ce1",
+    "hooks/detect-interrupted.py": "1f7248bf7e6c5df8cc0f81f4462b7f0c20e3d2c5421085f5f2fd17b3990856be",
     "hooks/hooks.json": "4e63cc82c4f718654582de28f2302138a12966acb2a9497152a6ea4e1ae8100c",
     "scripts/interrupted": "bfc69282a607b47a960207988b8c2f745f051bb0f6664da8c5df9d3fc82dcd37",
-    "skills/resume-interrupted/SKILL.md": "a45f1028231a82b6bf04e45b253791bf3293dac436e95c96d9ef984af6080d1d"
+    "skills/resume-interrupted/SKILL.md": "5aae6272c320c1c16de72ed944fe8e5ac1263c06438b0f965ecf73cd3582a686"
   },
   "schema": "haiggoh-portable-build/1",
-  "source_commit": "213450feb788832aa4ae42fe34ee543c067a6a20",
+  "source_commit": "1cd74308cf929af037a67bd14c95956e29231da5",
   "source_repo": "haiggoh/resume-interrupted",
   "transform_version": "1"
 }

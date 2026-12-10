@@ -1086,6 +1086,36 @@ pd = proj_with([("abc12345-aaaa.jsonl", TAIL_RECS, None)])
 out, _, code = launch(["tail", "abc12345", "--dir", pd, "--no-audit"])
 check(code == 0 and "step one done" in out, "tail resolves a session-id prefix inside --dir")
 
+print("== obs 0188: tail #N = 1-based JSONL line, uuid in rows, --full/--record lossless ==")
+LONG = "x" * 500
+long_rec = U(LONG)
+long_rec["uuid"] = "uuid-long-1"
+tp3 = session([U("short one"), {"type": "system", "note": "bookkeeping noise"}, long_rec])
+out, _, code = launch(["tail", tp3, "--no-audit"])
+check(code == 0, "tail exits 0 on the mixed transcript")
+line3 = [ln for ln in out.splitlines() if "xxxx" in ln and ln.lstrip().startswith("#")]
+check(len(line3) == 1 and line3[0].lstrip().startswith("#3"),
+      "#N is the 1-based JSONL line number (long user turn is line 3), got %r" % line3[:1])
+check("1-based JSONL line" in out, "the header states what #N means")
+check(LONG not in out, "default tail clips the long text")
+out, _, _ = launch(["tail", tp3, "--full", "--no-audit"])
+check(LONG in out, "--full prints the full text, lossless")
+out, _, _ = launch(["tail", tp3, "--json", "--no-audit"])
+tj = json.loads(out)
+check(any(r.get("uuid") == "uuid-long-1" and r.get("index") == 3 for r in tj["records"]),
+      "--json rows carry uuid and the 1-based line index")
+out, _, code = launch(["tail", tp3, "--record", "3", "--no-audit"])
+check(code == 0 and LONG in out, "--record N expands line N to the full raw record")
+if code == 0:
+    check(json.loads(out).get("uuid") == "uuid-long-1", "--record N returns the raw record with its uuid")
+out, _, code = launch(["tail", tp3, "--record", "uuid-long-1", "--no-audit"])
+check(code == 0 and LONG in out, "--record <uuid> expands by uuid")
+_, err, code = launch(["tail", tp3, "--record", "99", "--no-audit"])
+check(code == 2 and "99" in err, "--record with an unknown N fails loudly")
+out, _, code = launch(["tail", tp3, "--record", "2", "--no-audit"])
+check(code == 0 and "bookkeeping noise" in out,
+      "--record N expands ANY JSONL line, including non-conversational records")
+
 print("== v0.7.0: precedence -- an error turn outranks an unmatched tool_use ==")
 c = detect.classify(session([U("go"), A("working"), TOOL, AERR(BUDGET)]))
 check(c["reason"] == "limit-kill",

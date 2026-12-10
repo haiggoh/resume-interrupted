@@ -24,6 +24,8 @@ session id, a `.jsonl` path, a pasted `ID: …` row, or a "📡 <model> · <xx>"
   and so is a skill suggestion from another plugin or hook. Resuming a different session
   than the one named is the failure this section exists to prevent.
 - An id or path → run exactly `interrupted tail <id-or-path>` (add `--records 40` to widen).
+  `#N` is the 1-based JSONL line number; expand one record to its full raw text with
+  `--record <N|uuid>`, and untruncate the view with `--full`.
   A bare id is looked up in the current project's folder, then in every project folder, so
   you need **no** `--project`. If it reports `ambiguous`, ask the user which one.
   Report the verdict and resume, even if it says `not interrupted`: the user asked for THIS
@@ -293,6 +295,13 @@ you have one.)
 >
 > ```
 > python3 "$(ls -dt ~/.claude/plugins/cache/*/resume-interrupted/*/hooks/detect-interrupted.py | head -1)" --list
+
+> **Dogfooding a release (obs 0224):** the PATH shim and the hook file are DIFFERENT surfaces —
+> a no-argument invocation through the shim is the CLI (`--list`); the no-argument SessionStart
+> hook mode is reachable only through the installed hook file with hook JSON on stdin. Drive CLI
+> scenarios through the shim and hook scenarios through the installed hook file, resolve the
+> installed root from `installed_plugins.json` (installPath), and assert the installed copy's
+> version in the dogfood script so it aborts rather than testing the wrong copy.
 > ```
 
 It prints every interrupted session, most recent first, and marks the most likely resume
