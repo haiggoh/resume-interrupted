@@ -4,7 +4,7 @@
 User-directed in session 972c0262 (2026-11-16 ~16:00 CET), four requirements:
 1. `/resume-interrupted` invoked alone must surface the two most recent budget-killed sessions
    (`a483fbfd` — plans/motion-pipeline work, and `d75e7528` — ClaudeWorkspace repo work; both
-   died 2026-11-16 13:47 UTC on `422 Budget has been exceeded`, Joyia-Code-M4m $40 cap).
+   died 2026-11-16 13:47 UTC on `422 Budget has been exceeded`, Org-Code-M4m $40 cap).
 2. Sessions that are alive AND making progress must never be candidates — verify the filter.
 3. Recency wins once filtered for "actually interrupted".
 4. Offering the most likely candidates via AskUserQuestion becomes part of the SKILL.md routine.
@@ -70,7 +70,7 @@ lists a483fbfd first. Release notes = CHANGELOG section verbatim, NO 🤖 traile
 
 ## After the ship (same session, separate step)
 Resume the two budget-killed sessions EACH SEPARATELY via free-session-handover
-(free lane — the Joyia $40 cap is still in force until 2026-11-17 00:10 UTC; free lane is
+(free lane — the gateway $40 cap is still in force until 2026-11-17 00:10 UTC; free lane is
 unaffected): handoff doc per session, launch via free-agents `bin/launch-remote-window.sh`
 in a real Terminal window (sudo-in-terminal.sh wrapper), verify registration + handover receipt.
 
