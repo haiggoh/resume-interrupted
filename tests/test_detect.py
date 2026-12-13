@@ -2246,5 +2246,84 @@ d = proj_with([("mt-6902.jsonl", mrev, int(_T10_KILL_TS))])
 check(detect.picked_up_by(os.path.join(d, "mt-6902.jsonl"), d, REG) is None,
       "stale: package dir mtime floors staleness when manifest created_at is missing")
 
+# (6b) same interleave, launches reversed: still succA (pins against FIFO mutants)
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+_tk_root_with_journal("rootI2-6506", [
+    {"kind": "wall", "sid": "sessA-6502", "ts": _isots(_T10_KILL_TS - 30), "tk": "tk-A", "line": 10},
+    {"kind": "wall", "sid": "sessB-6503", "ts": _isots(_T10_KILL_TS - 10), "tk": "tk-B", "line": 20},
+    {"kind": "launch", "tk": "tk-B", "successor": "succB-6505", "ts": _isots(_T10_KILL_TS)},
+    {"kind": "launch", "tk": "tk-A", "successor": "succA-6504", "ts": _isots(_T10_KILL_TS + 30)},
+])
+d = proj_with([("sessA-6502.jsonl", KILL_TS, int(_T10_KILL_TS))])
+check(detect.picked_up_by(os.path.join(d, "sessA-6502.jsonl"), d, REG) == ("succA-6504", "takeover"),
+      "stale: reversed launch order still pairs by tk (succA)")
+
+# (6c) legacy tk-less wall + foreign tk launch: no hijack
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+_tk_root_with_journal("rootI3-6507", [
+    {"kind": "wall", "sid": "legA-6508", "ts": _isots(_T10_KILL_TS - 30), "line": 10},
+    {"kind": "wall", "sid": "sessB-6503", "ts": _isots(_T10_KILL_TS - 10), "tk": "tk-B", "line": 20},
+    {"kind": "launch", "tk": "tk-B", "successor": "succB-6505", "ts": _isots(_T10_KILL_TS)},
+    {"kind": "launch", "tk": "tk1", "successor": "succ-legA-6509", "ts": _isots(_T10_KILL_TS + 30)},
+])
+d = proj_with([("legA-6508.jsonl", KILL_TS, int(_T10_KILL_TS))])
+check(detect.picked_up_by(os.path.join(d, "legA-6508.jsonl"), d, REG) == ("succ-legA-6509", "takeover"),
+      "stale: a foreign tk launch does not hijack a legacy tk-less wall")
+
+# (7b) string-content user record post-wall still counts as activity
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+W7b = _T10_KILL_TS - 600
+_tk_root_with_journal("rootS2-6611", [
+    {"kind": "wall", "sid": "str-6612", "ts": _isots(W7b), "tk": "tk-s", "line": 50},
+    {"kind": "launch", "tk": "tk-s", "successor": "succ-s-6613", "ts": _isots(W7b + 60)},
+])
+srev = [dict(U("do it"), timestamp=_isots(W7b - 120), uuid="s-1"),
+        dict(A("working"), timestamp=_isots(W7b - 60), uuid="s-2"),
+        dict(AS_(KILL429, 429), timestamp=_isots(W7b), uuid="s-3"),
+        {"type": "user", "timestamp": _isots(W7b + 120), "uuid": "s-4",
+         "message": {"role": "user", "content": "revived as a plain string"}},
+        dict(LP("revived"), timestamp=_isots(W7b + 120))]
+d = proj_with([("str-6612.jsonl", srev, int(_T10_KILL_TS))])
+check(detect.picked_up_by(os.path.join(d, "str-6612.jsonl"), d, REG) is None,
+      "stale: a string-content user prompt post-wall unsuppresses")
+
+# (9b) missing chain-tip dir falls back to the newest package for the sid
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+W9b = _T10_KILL_TS - 600
+root = _tk_root_with_journal("rootX2-6901", [
+    {"kind": "wall", "sid": "xs2-6902", "ts": _isots(W9b), "tk": "tk-GONE", "line": 10},
+    {"kind": "launch", "tk": "tk-GONE", "successor": "succ-gone-6903", "ts": _isots(W9b + 60)},
+])
+_tk_pkg(root, "tk-C", "xs2-6902", _isots(_T10_KILL_TS - 30), succ="succ-C-6904")
+d = proj_with([("xs2-6902.jsonl", KILL_TS, int(_T10_KILL_TS))])
+check(detect.picked_up_by(os.path.join(d, "xs2-6902.jsonl"), d, REG) == ("succ-C-6904", "takeover"),
+      "stale: a vanished chain-tip dir falls back to the newest package for the source")
+
+# (11) trailing-slash FA_TAKEOVER_DIR at the lineage dir still resolves packages
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+root = _tk_root_with_journal("rootT2-7001", [])
+_tk_pkg(root, "tk-P", "tsl-7002", _isots(_T10_KILL_TS - 30), succ="succ-P-7003")
+os.environ["FA_TAKEOVER_DIR"] = os.path.join(root, "lineage") + "/"
+d = proj_with([("tsl-7002.jsonl", KILL_TS, int(_T10_KILL_TS))])
+check(detect.picked_up_by(os.path.join(d, "tsl-7002.jsonl"), d, REG) == ("succ-P-7003", "takeover"),
+      "stale: trailing-slash override still resolves the takeover root for packages")
+
+# (6d) a consumed legacy wall does not pair with a second launch
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+_tk_root_with_journal("rootI4-6510", [
+    {"kind": "wall", "sid": "legB-6511", "ts": _isots(_T10_KILL_TS - 30), "line": 10},
+    {"kind": "launch", "tk": "tk1", "successor": "succ-legB-6512", "ts": _isots(_T10_KILL_TS)},
+    {"kind": "launch", "tk": "tk2", "successor": "succ-WRONG-6513", "ts": _isots(_T10_KILL_TS + 30)},
+])
+d = proj_with([("legB-6511.jsonl", KILL_TS, int(_T10_KILL_TS))])
+check(detect.picked_up_by(os.path.join(d, "legB-6511.jsonl"), d, REG) == ("succ-legB-6512", "takeover"),
+      "stale: one legacy wall pairs with one launch (then is consumed)")
+
 print("\n%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)
