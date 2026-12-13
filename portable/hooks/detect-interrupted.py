@@ -935,9 +935,12 @@ def _find_takeover_successor(root, source_sid):
             if not fname.endswith(".jsonl"):
                 continue
             journal_sid = fname[:-6]
+            events = _read_lineage_journal(root, journal_sid)
+            wall_tks = {ev.get("tk") for ev in events
+                        if ev.get("kind") == "wall" and ev.get("tk")}
             pending = {}      # tk -> wall event (walls of source_sid carrying tk)
             last_wall = None  # most recent tk-less wall of source_sid (legacy shape)
-            for ev in _read_lineage_journal(root, journal_sid):
+            for ev in events:
                 seq += 1
                 if ev.get("kind") == "wall" and ev.get("sid") == source_sid:
                     if ev.get("tk"):
@@ -950,8 +953,10 @@ def _find_takeover_successor(root, source_sid):
                         continue
                     ltk = ev.get("tk")
                     wall_ev = pending.pop(ltk, None) if ltk else None
-                    if wall_ev is None:
-                        wall_ev = last_wall   # legacy fixture shape: tk-less wall
+                    # legacy shape only: a tk-less launch, or a launch whose tk matches
+                    # no wall in this journal — never a foreign session's launch
+                    if wall_ev is None and (not ltk or ltk not in wall_tks):
+                        wall_ev, last_wall = last_wall, None   # consumed after pairing
                     if wall_ev is None:
                         continue
                     ts = _parse_iso_utc(wall_ev.get("ts"))
@@ -991,6 +996,8 @@ def _pkg_json(root, tk_id, name):
 def _superseded_chain_tip(root, tk_id, max_hops=25):
     """Follow <root>/<tk>/SUPERSEDED markers (free-agents fa_capture.mark_superseded
     writes the NEWER package id there) to the chain tip; None on loop/absence."""
+    if not root:
+        return None
     seen = set()
     cur = tk_id
     for _ in range(max_hops):
@@ -1056,6 +1063,11 @@ def _source_active_after(path, floor_dt):
         role = m.get("role")
         if role == "user":
             content = m.get("content")
+            if isinstance(content, str):
+                t = content.strip()
+                if t and not t.startswith("<local-command-stdout>"):
+                    return True
+                continue
             items = content if isinstance(content, list) else []
             for i in items:
                 if isinstance(i, dict) and i.get("type") == "text":

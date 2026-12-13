@@ -113,7 +113,7 @@
   ],
   "files": {
     ".claude-plugin/plugin.json": "2a2c05d015e56c56db1a9042a06bc39a42e2ef3d7f2dc4836e476807cfc78061",
-    "hooks/detect-interrupted.py": "b771d13a1ee7e41bb1ddadb2e00f2ef3666913171ed60e0e5c64aa212caf7df7",
+    "hooks/detect-interrupted.py": "443918123ba0e44938fc8bf5688234810177ac380b138c9fe4547ade926f49f3",
     "hooks/hooks.json": "751eaad03bff3195adca980a3aa302dceb339f39941a4e7f4acda646886b2028",
     "lib/door/door-kit.json": "4e28199634a56e7126c87314324133dcf601b3ccb58949e4977ee6c5d5dc1bce",
     "lib/door/door-uv.sh": "39f650fd9615b1312ce767b657d6d80596d89dca4919b109967918e47551eeb9",
@@ -123,7 +123,7 @@
     "skills/resume-interrupted/SKILL.md": "1c5514916fa865d255c9f8e557725f5fc2e28156a34baa255a4e26e54170ec0a"
   },
   "schema": "haiggoh-portable-build/1",
-  "source_commit": "a2d5270a12ac8a7848e987c79eed51fb4ab3bfa4",
+  "source_commit": "33ac8b9ad571cc3144246f82cc0b82cee49a172e",
   "source_repo": "haiggoh/resume-interrupted",
   "transform_version": "1"
 }
