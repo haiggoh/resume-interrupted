@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.10.1] — 2026-12-13 — dependency floor: both doors routed through the door kit
+
+### Fixed — both doors now meet the floor contract (never SILENT, never CRASH)
+
+- The floor rollout audit found both doors failing the dependency floor: the SessionStart
+  hook was SILENT at both floors (the old `2>/dev/null || true` in `hooks/hooks.json`
+  turned a missing `python3` into exit 0 with no output — the contract's worst failure),
+  and `bin/interrupted` CRASHed at the base floor (`line 39: exec: python3: not found`).
+- `bin/interrupted` is now a POSIX sh door wrapper (vendored `lib/door` kit, cc-door
+  shape): it finds a Python ≥ 3.9 — `PATH` first, Apple's installer shim excluded without
+  the Command Line Tools, then a private uv-fetched Python — and execs
+  `hooks/detect-interrupted.py` with that interpreter first on `PATH`. Without one it
+  prints ONE reason naming the dependency and the root-free route: stderr + exit 1, or,
+  on a TTY, offers the private-uv fetch once per session (remembered via the session
+  marker; a visible re-offer per session, never a silent download).
+- `hooks/hooks.json` routes through the door (`sh …/bin/interrupted --hook`): missing
+  Python → ONE reason once per session on stdout, exit 0 — the session never breaks and
+  the floor probe classifies WORKS, not SILENT. The stderr/`|| true` swallowing that hid
+  every failure is gone; the door itself guarantees the never-breaks contract.
+- The kit ships in `portable/` too (the portable hook command repoints
+  `bin/interrupted` → `scripts/interrupted`, no top-level `bin/`); a `bin/door-kit` shim
+  lets rtc-ship's drift gate verify the vendored copy at ship time.
+- New `tests/test_doors.py` (routing pin; reason path: one line / once per session /
+  rc 0 / a stub curl never invoked; happy path; kit-sourcing guard) and
+  `tests/test_doors.sh` (both doors probed at the base floor via
+  `floor-sandbox.sh macos --probe`, asserting WORKS/REASON — never a skip).
+  `rtc-ship.json` declares `shell_floor: "3.2"` + `python_floor: "3.9"` with the door
+  tests as the floor commands — declared only after `rtc-ship.sh --test-only` printed
+  `python floor (3.9): pass` and `shell floor (bash 3.2): pass` (receipt in the commit
+  message). RED-first: old-code probes were SILENT (hook) + CRASH 127 (CLI) with 10
+  failing door tests; four mutations (hooks.json revert, stderr reason, marker bypass,
+  planted curl) each turned a specific guard RED before restore.
+
 ## [0.10.0] — 2026-12-10 — obs 0188 + 0224: tail #N=1-based line + uuid + --full/--record lossless; no-arg shim/hook contract pinned
 
 ### Added — the `interrupted tail` view is now addressable and lossless

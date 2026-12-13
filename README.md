@@ -179,11 +179,24 @@ This plugin is listed in the `haiggoh` marketplace (hosted in the
 
 Restart Claude Code so the SessionStart hook loads.
 
-## Requirements
+## Requirements and floor
+
+| feature | needs | on the floor | root-free route |
+|---|---|---|---|
+| SessionStart hook (`hooks/detect-interrupted.py` via the `bin/interrupted` door) | Python ≥ 3.9, POSIX sh | no Python: ONE reason once per session on stdout, exit 0; with Python (CLT floor): works — banner when a prior session was interrupted, quiet otherwise | `xcode-select --install`, or run `interrupted` once on a terminal to fetch a private Python via uv (~20 MB, no admin rights) |
+| `interrupted` CLI (`bin/interrupted` door → `hooks/detect-interrupted.py`) | Python ≥ 3.9, POSIX sh | no Python, no TTY: ONE reason on stderr, exit 1; on a TTY: offers the private-uv fetch once per session; with Python: full CLI | same as above |
+
+Full compatibility at the floor: **yes** — both doors WORK or print ONE reason naming the
+dependency and its root-free route (never SILENT, never CRASH). The vendored door kit
+(`lib/door/`, checksum-pinned in `lib/door/door-kit.json`) makes the doors bash-3.2 /
+POSIX-sh safe; `rtc-ship.json` declares `shell_floor: "3.2"` and `python_floor: "3.9"`,
+enforced by `tests/test_doors.sh` (floor probes) and `tests/test_doors.py` (routing, reason
+path, never-downloads) at ship time.
 
 - Claude Code (the SessionStart hook + skill are Claude Code features).
-- **Python 3** on `PATH` (standard library only — no pip installs). If `python3` is
-  missing the hook no-ops silently; it never blocks a session.
+- **Python 3.9+** on `PATH` (standard library only — no pip installs). Without it the
+  doors explain instead of failing silently: the hook prints one reason per session and
+  exits 0 (it never blocks a session), the CLI prints one reason and exits 1.
 
 ## Safety
 

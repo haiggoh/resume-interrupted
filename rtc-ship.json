@@ -7,9 +7,12 @@
   "manifest": ".claude-plugin/plugin.json",
   "changelog": "CHANGELOG.md",
 
-  "test_cmd": "python3 tests/test_detect.py && python3 tests/test_shortcuts.py",
+  "test_cmd": "python3 tests/test_detect.py && python3 tests/test_shortcuts.py && python3 tests/test_doors.py",
 
-
+  "shell_floor": "3.2",
+  "shell_floor_test_cmd": "sh tests/test_doors.sh",
+  "python_floor": "3.9",
+  "python_floor_test_cmd": "sh bin/interrupted --help",
 
   "refresh_plugin": "resume-interrupted",
   "require_default_branch_checkout": true

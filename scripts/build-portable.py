@@ -59,6 +59,10 @@ COPY_FILES = [
     "hooks/detect-interrupted.py",
     "scripts/interrupted",
     "skills/resume-interrupted/SKILL.md",
+    "lib/door/door.sh",
+    "lib/door/door-uv.sh",
+    "lib/door/needs",
+    "lib/door/door-kit.json",
 ]
 HOST_TO_PORTABLE = {"scripts/interrupted": "bin/interrupted"}
 TRANSFORMS = {
@@ -69,6 +73,11 @@ TRANSFORMS = {
          '`python3 "$CLAUDE_PLUGIN_ROOT/scripts/interrupted"`'),
         ("that means the plugin's `bin/`",
          "that means the plugin's bin/ is not installed (portable packages ship scripts/ instead)"),
+    ],
+    # the portable package has no top-level bin/ (platform rule): the door wrapper lives
+    # at scripts/interrupted there, so the hook's door route is repointed for it
+    "hooks/hooks.json": [
+        ("${CLAUDE_PLUGIN_ROOT}/bin/interrupted", "${CLAUDE_PLUGIN_ROOT}/scripts/interrupted"),
     ],
 }
 
@@ -84,9 +93,10 @@ COMPONENTS = [
      "surfaces": {"chat": True, "cowork": True, "code": True},
      "notes": "the PATH-guidance sentence is rewritten for the portable layout (no bin/ on PATH)"},
     {"path": "hooks/hooks.json", "kind": "hooks",
-     "adaptation_class": "native-unchanged", "evidence_level": "source-inspected",
+     "adaptation_class": "mechanical", "evidence_level": "source-inspected",
      "surfaces": {"chat": False, "cowork": True, "code": True},
-     "notes": "SessionStart detect hook; hooks stay in hooks/"},
+     "notes": "SessionStart detect hook routed through the door wrapper; the portable copy "
+              "repoints bin/interrupted -> scripts/interrupted (no top-level bin/)"},
     {"path": "hooks/detect-interrupted.py", "kind": "hook-script",
      "adaptation_class": "native-unchanged", "evidence_level": "source-inspected",
      "surfaces": {"chat": False, "cowork": True, "code": True},
@@ -94,8 +104,25 @@ COMPONENTS = [
     {"path": "scripts/interrupted", "kind": "script",
      "adaptation_class": "mechanical", "evidence_level": "source-inspected",
      "surfaces": {"chat": False, "cowork": True, "code": True},
-     "notes": "bash launcher moved bin/ -> scripts/; derives the plugin root as SCRIPT_DIR/.., "
-              "which is the portable root from scripts/ — verbatim copy works"},
+     "notes": "POSIX sh door wrapper (lib/door kit) moved bin/ -> scripts/; derives the "
+              "plugin root as SCRIPT_DIR/.., which is the portable root from scripts/ — "
+              "verbatim copy works"},
+    {"path": "lib/door/door.sh", "kind": "script",
+     "adaptation_class": "native-unchanged", "evidence_level": "source-inspected",
+     "surfaces": {"chat": False, "cowork": True, "code": True},
+     "notes": "vendored door kit (run-to-completion); POSIX sh floor-check helpers"},
+    {"path": "lib/door/door-uv.sh", "kind": "script",
+     "adaptation_class": "native-unchanged", "evidence_level": "source-inspected",
+     "surfaces": {"chat": False, "cowork": True, "code": True},
+     "notes": "vendored door kit; pinned private-uv route for the interactive CLI door"},
+    {"path": "lib/door/needs", "kind": "data",
+     "adaptation_class": "native-unchanged", "evidence_level": "source-inspected",
+     "surfaces": {"chat": False, "cowork": True, "code": True},
+     "notes": "vendored door kit; declarative dependency table"},
+    {"path": "lib/door/door-kit.json", "kind": "data",
+     "adaptation_class": "native-unchanged", "evidence_level": "source-inspected",
+     "surfaces": {"chat": False, "cowork": True, "code": True},
+     "notes": "vendored door kit manifest; sha256 of every kit file, verified by door-kit check"},
 ]
 
 

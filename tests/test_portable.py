@@ -59,8 +59,12 @@ def test_host_to_portable_file_set_is_pinned():
     for s in sorted(ROOT.glob("skills/*/SKILL.md")):
         assert (PORTABLE / s.relative_to(ROOT)).is_file(), f"host skill missing: {s}"
     hooks = json.loads((PORTABLE / "hooks" / "hooks.json").read_text(encoding="utf-8"))
-    refs = re.findall(r"\$\{?CLAUDE_PLUGIN_ROOT\}?/hooks/([A-Za-z0-9_.-]+)", json.dumps(hooks))
-    assert refs and all((PORTABLE / "hooks" / r).is_file() for r in refs), refs
+    # the door route references scripts/ in portable (no top-level bin/), the entry keeps
+    # hooks/ — both must resolve inside the package
+    refs = re.findall(r"\$\{?CLAUDE_PLUGIN_ROOT\}?/(?:hooks|scripts)/([A-Za-z0-9_.-]+)",
+                      json.dumps(hooks))
+    assert refs and all((PORTABLE / "hooks" / r).is_file() or
+                        (PORTABLE / "scripts" / r).is_file() for r in refs), refs
     cli = PORTABLE / "scripts" / "interrupted"
     assert cli.is_file() and cli.read_bytes() == (ROOT / "bin" / "interrupted").read_bytes()
     sk = (PORTABLE / "skills" / "resume-interrupted" / "SKILL.md").read_text(encoding="utf-8")

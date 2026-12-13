@@ -1,41 +1,122 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/sh
+# interrupted — door wrapper for resume-interrupted's Python entry (lib/door kit; README
+# "Requirements and floor" lists the doors). The real entry stays
+# hooks/detect-interrupted.py (no args + hook JSON on stdin = hook mode; any argv = the
+# CLI); this wrapper adds the floor check in front of it: /bin/sh + bash 3.2 safe, and no
+# python3 without the Command Line Tools (/usr/bin/python3 is then only Apple's installer
+# shim, which must never be executed).
+#
+# Usage:  interrupted [--hook] [args...]
+#   --hook   non-interactive caller (hooks.json): missing Python -> ONE reason once per
+#            session on stdout, exit 0, so the session never breaks.
+#   default  interactive CLI: bare invocation stays CLI list mode (the entry gets
+#            --list); on a TTY it offers the root-free uv fetch ONCE per session;
+#            otherwise ONE reason on stderr, exit 1.
+#   args are forwarded UNPARSED to the entry (shim contract): the entry owns the parser,
+#   so its --help prints its own usage (this wrapper's only own flag is --hook) and a
+#   bad flag exits 2 from it.
+# shellcheck shell=sh
+set -u
 
-# Resolve this launcher through any symlink chain before deriving the
-# plugin root. This supports both Claude Code's plugin bin/ PATH entry
-# and development links such as ~/.local/bin/interrupted.
-SOURCE="${BASH_SOURCE[0]}"
-
-while [[ -L "$SOURCE" ]]; do
-  SOURCE_DIR="$(
-    CDPATH= cd -P -- "$(dirname -- "$SOURCE")" &&
-    pwd -P
-  )"
-  LINK_TARGET="$(readlink "$SOURCE")"
-
-  if [[ "$LINK_TARGET" = /* ]]; then
-    SOURCE="$LINK_TARGET"
-  else
-    SOURCE="$SOURCE_DIR/$LINK_TARGET"
-  fi
+# ROOT resolution with pure builtins: a door must not depend on dirname/readlink being
+# on PATH (a bare floor PATH has neither; readlink is only needed through a symlink).
+SELF=$0
+while [ -L "$SELF" ] && command -v readlink >/dev/null 2>&1; do
+  LINK=$(readlink "$SELF")
+  case $LINK in
+    /*) SELF=$LINK ;;
+    */*) SELF=${SELF%/*}/$LINK ;;
+    *) SELF=$LINK ;;
+  esac
 done
+case $SELF in
+  */*) SELF_DIR=${SELF%/*} ;;
+  *)   SELF_DIR=. ;;
+esac
+ROOT=$(cd "$SELF_DIR/.." && pwd)
+# shellcheck disable=SC1091  # sourced at runtime from the resolved repo root
+. "$ROOT/lib/door/door.sh"
+# shellcheck disable=SC1091  # door_need_uv + DOOR_UV_VERSION for the private-uv route
+. "$ROOT/lib/door/door-uv.sh"
 
-SCRIPT_DIR="$(
-  CDPATH= cd -P -- "$(dirname -- "$SOURCE")" &&
-  pwd -P
-)"
+# shellcheck disable=SC2034  # read by the sourced door.sh, not by this file
+DOOR_PROG=interrupted
+# shellcheck disable=SC2034
+DOOR_INTERACTIVE="interrupted (run once on a terminal to fetch a private Python, no admin rights)"
 
-PLUGIN_ROOT="$(
-  CDPATH= cd -P -- "$SCRIPT_DIR/.." &&
-  pwd -P
-)"
+ENTRY="$ROOT/hooks/detect-interrupted.py"
+if [ ! -f "$ENTRY" ]; then
+  printf 'interrupted: entry not found: %s\n' "$ENTRY" >&2
+  exit 2
+fi
 
-# The underlying Python file defaults to SessionStart-hook mode and waits
-# for hook JSON on stdin. The user-facing CLI defaults to browse mode.
-if (( $# == 0 )); then
+MODE=cli
+case ${1:-} in
+  --hook) MODE=hook; shift ;;
+esac
+if [ "$MODE" = cli ] && [ $# -eq 0 ]; then
+  # the no-arg contract (obs 0224): bare `interrupted` through the PATH shim is CLI list mode
   set -- --list
 fi
 
-exec python3 \
-  "$PLUGIN_ROOT/hooks/detect-interrupted.py" \
-  "$@"
+out=$(door_need_python 3.9 2>&1); rc=$?
+py=
+case $rc in
+  0) py=$out ;;
+  2) printf '%s\n' "$out" >&2; exit 2 ;;  # DOOR_PYTHON set-but-invalid: fail loudly
+  *) reason=$out ;;
+esac
+
+# A private uv-fetched Python from an earlier interactive run is reused without asking
+# again (uv python find never downloads); PATH and CLT Python still win.
+if [ -z "$py" ]; then
+  _ri_uv=${DOOR_HOME:-$HOME/.local/share/door-kit}/uv-$DOOR_UV_VERSION/uv
+  if [ -x "$_ri_uv" ] && _ri_py=$("$_ri_uv" python find 3.9 2>/dev/null); then
+    py=$_ri_py
+  fi
+fi
+
+if [ -z "$py" ] && [ "$MODE" = cli ] && door_is_tty; then
+  MARK="${TMPDIR:-/tmp}/door-once-${DOOR_SESSION:-$PPID}/uv-offer"
+  if [ ! -e "$MARK" ]; then
+    printf '%s\n' 'interrupted: needs Python >= 3.9. Fetch a private Python via uv (~20 MB, no admin rights)? [y/N]' >&2
+    read -r ans || ans=
+    mkdir -p "$(dirname "$MARK")" 2>/dev/null
+    : > "$MARK" 2>/dev/null
+    case $ans in
+      [yY]|[yY][eE][sS])
+        # Only stdout is captured: fd 2 stays the terminal, so door_need_uv's door_is_tty
+        # check still sees a real tty inside $(...) — and on failure its ONE reason goes
+        # straight to the user's stderr.
+        if uv=$(DOOR_ALLOW_INSTALL=1 door_need_uv); then
+          "$uv" python install 3.9 >/dev/null 2>&1 || true
+          # stdout only: a stderr warning from uv must not pollute the python path
+          if py_out=$("$uv" python find 3.9 2>/dev/null); then
+            py=$py_out
+          else
+            # exit here: falling through would stack a second, generic reason on stderr
+            printf '%s\n' "interrupted: uv is installed but 'uv python find 3.9' found no Python 3.9 — run 'uv python install 3.9' once on a terminal" >&2
+            exit 1
+          fi
+        fi ;;
+    esac
+  fi
+fi
+
+if [ -z "$py" ]; then
+  if [ "$MODE" = hook ]; then
+    # Once per session, to STDOUT with exit 0: a hook's stdout with exit 0 is displayed
+    # (never breaks the session), and the floor probe classifies it WORKS, not SILENT
+    # (cc-door pattern). Marker key is pure-builtin; a hook never downloads anything.
+    door_once "python-${ENTRY##*/}" "$reason" 2>&1
+    exit 0
+  fi
+  printf '%s\n' "$reason" >&2
+  exit 1
+fi
+
+case $py in
+  */*) PYDIR=${py%/*} ;;
+  *)   PYDIR=. ;;
+esac
+door_exec "$PYDIR" "$py" "$ENTRY" "$@"
