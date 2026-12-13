@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.10.2] — 2026-12-13 — takeover suppression names the ACTIVE driver and expires on revival
+
+### Fixed — a takeover now suppresses only while it is the ACTIVE one and the source stayed quiet
+
+- The takeover route of picked-up detection returned the FIRST wall->launch pair in the
+  lineage journals; on an append-only journal that is the OLDEST takeover, so a dead
+  successor stayed the named driver after newer takeovers launched (d2736f10 reported
+  42b0315d instead of the live 07358ddf). The NEWEST pair now wins, and launches pair
+  with their wall by tk, so interleaved journals cannot name another session's successor.
+- SUPERSEDED package markers are followed to the chain tip (cross-session chains
+  included), and a launched takeover package binds even when the journal has no launch
+  event; a vanished chain-tip dir falls back to the newest package for the source.
+- Suppression expires when the source transcript shows activity after the takeover's
+  wall/created_at — a revived session is a resume candidate again. Kill records
+  (isApiErrorMessage/apiErrorStatus), tool_result bookkeeping, last-prompt markers and
+  command-stdout echoes do NOT count as activity; the package dir mtime is the floor
+  when created_at is unparseable.
+- 15 new tests (RED-first where the bug was real); 16-mutant battery all RED on the
+  expected assertion; full gate 390/390 + shortcuts + doors + portable.
+
 ## [0.10.1] — 2026-12-13 — dependency floor: both doors routed through the door kit
 
 ### Fixed — both doors now meet the floor contract (never SILENT, never CRASH)
