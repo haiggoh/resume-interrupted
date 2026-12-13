@@ -18,11 +18,23 @@
 # shellcheck shell=sh
 set -u
 
-# ROOT resolution with pure builtins: a door must not depend on dirname/readlink being
-# on PATH (a bare floor PATH has neither; readlink is only needed through a symlink).
+# ROOT resolution, floor-safe: chase symlinks with readlink when it is on PATH, else with a
+# pure-builtin parse of `ls -l` (ls lives in /bin, so it is floor-available; readlink may
+# not be — joyia-keyswitch 0.5.2 measured the crash when the chase silently skipped).
+# Hop-capped against symlink cycles.
 SELF=$0
-while [ -L "$SELF" ] && command -v readlink >/dev/null 2>&1; do
-  LINK=$(readlink "$SELF")
+_hops=0
+while [ -L "$SELF" ] && [ "$_hops" -lt 10 ]; do
+  _hops=$((_hops+1))
+  if command -v readlink >/dev/null 2>&1; then
+    LINK=$(readlink "$SELF")
+  else
+    _lsout=$(ls -l "$SELF" 2>/dev/null) || break
+    case $_lsout in
+      *" -> "*) LINK=${_lsout##* -> } ;;
+      *) break ;;
+    esac
+  fi
   case $LINK in
     /*) SELF=$LINK ;;
     */*) SELF=${SELF%/*}/$LINK ;;
@@ -34,6 +46,14 @@ case $SELF in
   *)   SELF_DIR=. ;;
 esac
 ROOT=$(cd "$SELF_DIR/.." && pwd)
+# The kit must exist once ROOT is right; if it still does not, print ONE reason naming the
+# install route and exit 1 — never the raw source crash (floor classifier reads it as CRASH).
+if [ ! -f "$ROOT/lib/door/door.sh" ]; then
+  # message must match floor-sandbox's REASON regex (`needs <token>:`) so a broken install
+  # classifies REASON, never CRASH
+  printf 'interrupted: needs door-kit: %s/lib/door/door.sh is missing (install or symlink broken); reinstall the resume-interrupted plugin (get-haiggoh apply) or run bin/interrupted from the repo checkout\n' "$ROOT" >&2
+  exit 1
+fi
 # shellcheck disable=SC1091  # sourced at runtime from the resolved repo root
 . "$ROOT/lib/door/door.sh"
 # shellcheck disable=SC1091  # door_need_uv + DOOR_UV_VERSION for the private-uv route

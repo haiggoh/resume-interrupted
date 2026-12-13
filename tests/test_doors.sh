@@ -8,6 +8,8 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
 fail=0
 STEPS=$(mktemp)
+T=$(mktemp -d)
+trap 'rm -f "$STEPS"; rm -rf "$T"' EXIT
 printf 'true\n' > "$STEPS"
 
 probe() { # <name> <cmd>
@@ -25,6 +27,19 @@ probe() { # <name> <cmd>
 probe hook-door "printf '%s' '{\"session_id\":\"floor-doors\"}' | sh '$ROOT/bin/interrupted' --hook"
 # the CLI door (README + SKILL.md document this route): base floor, no TTY -> ONE reason on stderr
 probe cli-door "sh '$ROOT/bin/interrupted' --help"
+
+# Installed-route door: reached through a SYMLINK with a readlink-less PATH, the chase must
+# fall back to `ls -l` (joyia-keyswitch 0.5.2 measured the CRASH here). Through the symlink
+# the door must print the same REASON as the direct route, never CRASH.
+ln -s "$ROOT/bin/interrupted" "$T/interrupted-link"
+probe via-symlink "sh '$T/interrupted-link' --help"
+
+# Broken-install guard: a wrapper copy whose ROOT has no lib/door must print ONE reason
+# (REASON, `needs door-kit:` — matches floor-sandbox's classifier regex), never the raw
+# source crash (CRASH). Planted negative for the kit guard.
+mkdir -p "$T/broken"
+cp "$ROOT/bin/interrupted" "$T/broken/interrupted"
+probe broken-install "sh '$T/broken/interrupted' --help"
 
 rm -f "$STEPS"
 if [ "$fail" -eq 0 ]; then
