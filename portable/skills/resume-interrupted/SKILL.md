@@ -251,6 +251,10 @@ newest context wins.
   — and offers to check the successor instead of resuming. Before a reset it NEVER suggests
   resuming the killed session (that would burn the last of the old key); after a reset it
   offers `fa-takeover takeback <sid8>` as one option — a suggestion, never an instruction.
+  The named driver is the ACTIVE takeover's successor (the newest journal wall->launch
+  pair, following SUPERSEDED package markers), and the suppression expires when the
+  source transcript shows activity after that takeover — a revived session is a resume
+  candidate again, not "taken over".
 - A **takeover successor** that itself died is a normal interrupted session, but its notice
   names its lineage (root + source) so you do not assume it was the sole successor.
 

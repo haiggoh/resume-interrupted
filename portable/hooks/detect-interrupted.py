@@ -920,28 +920,158 @@ def _read_lineage_journal(root, root_sid):
 
 
 def _find_takeover_successor(root, source_sid):
-    """Find a takeover successor for source_sid in the lineage journals.
+    """NEWEST wall->launch pair for source_sid across all lineage journals.
 
-    Scans all journals for a 'wall' event naming source_sid followed by a 'launch'
-    event in the same journal. Returns (successor_sid, journal_root_sid) or (None, None).
-    """
+    Returns (successor_sid, journal_root_sid, wall_event) or (None, None, None).
+    (0.10.2) the FIRST pair used to win; on an append-only journal that is the
+    OLDEST takeover, so a dead successor stayed the named driver after newer
+    takeovers launched (d2736f10 reported 42b0315d instead of live 07358ddf)."""
+    best = None   # (wall_ts_epoch or -1.0, succ, journal_sid, wall_ev)
     try:
-        for fname in os.listdir(root):
+        for fname in sorted(os.listdir(root)):
             if not fname.endswith(".jsonl"):
                 continue
             journal_sid = fname[:-6]
-            events = _read_lineage_journal(root, journal_sid)
-            saw_wall = False
-            for ev in events:
+            wall_ev = None
+            for ev in _read_lineage_journal(root, journal_sid):
                 if ev.get("kind") == "wall" and ev.get("sid") == source_sid:
-                    saw_wall = True
-                elif saw_wall and ev.get("kind") == "launch":
+                    wall_ev = ev
+                elif wall_ev is not None and ev.get("kind") == "launch":
                     succ = ev.get("successor")
-                    if succ:
-                        return succ, journal_sid
+                    if not succ:
+                        continue
+                    ts = _parse_iso_utc(wall_ev.get("ts"))
+                    key = ts.timestamp() if ts is not None else -1.0
+                    if best is None or key >= best[0]:
+                        best = (key, succ, journal_sid, wall_ev)
     except Exception:
         pass
-    return None, None
+    if best is None:
+        return None, None, None
+    return best[1], best[2], best[3]
+
+
+def _takeover_root_of(journal_root):
+    """The takeover root owning journal_root (producer shape <root>/lineage/), else
+    None for a bare lineage dir (test override) — then no tk-* packages exist."""
+    if journal_root and os.path.basename(journal_root) == "lineage":
+        return os.path.dirname(journal_root)
+    return None
+
+
+def _pkg_read(root, tk_id, name):
+    try:
+        with open(os.path.join(root, tk_id, name), encoding="utf-8") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def _pkg_json(root, tk_id, name):
+    try:
+        return json.loads(_pkg_read(root, tk_id, name) or "")
+    except Exception:
+        return None
+
+
+def _superseded_chain_tip(root, tk_id, max_hops=25):
+    """Follow <root>/<tk>/SUPERSEDED markers (free-agents fa_capture.mark_superseded
+    writes the NEWER package id there) to the chain tip; None on loop/absence."""
+    seen = set()
+    cur = tk_id
+    for _ in range(max_hops):
+        if not cur or cur in seen:
+            return None
+        seen.add(cur)
+        nxt = (_pkg_read(root, cur, "SUPERSEDED") or "").strip()
+        if not nxt:
+            return cur
+        cur = nxt
+    return None
+
+
+def _package_successor(root, tk_id):
+    lj = _pkg_json(root, tk_id, "launch.json")
+    if isinstance(lj, dict) and lj.get("successor_session_id"):
+        return lj["successor_session_id"]
+    return None
+
+
+def _latest_package_for(root, source_sid):
+    """Newest non-superseded tk-* package whose manifest source.session_id matches
+    (mirrors free-agents fa_capture.latest_package_for_session)."""
+    best, best_key = None, -1.0
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return None
+    for name in names:
+        if not name.startswith("tk-"):
+            continue
+        if (_pkg_read(root, name, "SUPERSEDED") or "").strip():
+            continue
+        m = _pkg_json(root, name, "manifest.json")
+        if not (isinstance(m, dict) and (m.get("source") or {}).get("session_id") == source_sid):
+            continue
+        ts = _parse_iso_utc(m.get("created_at") or "")
+        key = ts.timestamp() if ts is not None else -1.0
+        try:
+            key = max(key, os.path.getmtime(os.path.join(root, name)))
+        except OSError:
+            pass
+        if key > best_key:
+            best, best_key = name, key
+    return best
+
+
+def _source_active_after(path, floor_dt):
+    """True when the transcript shows real conversational activity after floor_dt: a
+    user prompt (tool_result bookkeeping excluded) or a non-error assistant turn.
+    Kill records (isApiErrorMessage/apiErrorStatus) and last-prompt markers do NOT
+    count — d2736f10's transcript grew 2146 -> 2151 lines of pure death records
+    after its wall, which must not read as a revival."""
+    if floor_dt is None:
+        return False
+    for rec in _records(path):
+        ts = _parse_iso_utc(rec.get("timestamp"))
+        if ts is None or ts <= floor_dt:
+            continue
+        m = rec.get("message") or {}
+        role = m.get("role")
+        if role == "user":
+            content = m.get("content")
+            items = content if isinstance(content, list) else []
+            if any(isinstance(i, dict) and i.get("type") == "tool_result" for i in items):
+                continue
+            return True
+        if role == "assistant" and not rec.get("isApiErrorMessage") and not rec.get("apiErrorStatus"):
+            return True
+    return False
+
+
+def _resolve_takeover(path, journal_root, sid):
+    """The ACTIVE takeover's successor for sid, or None when the takeover is stale
+    (the source transcript shows activity after the takeover's wall/created_at) or
+    no successor ever launched."""
+    succ, _, wall_ev = _find_takeover_successor(journal_root, sid)
+    floor = _parse_iso_utc((wall_ev or {}).get("ts")) if wall_ev else None
+    root = _takeover_root_of(journal_root)
+    if root:
+        tk0 = (wall_ev or {}).get("tk")
+        tip_tk = _superseded_chain_tip(root, tk0) if tk0 else None
+        if tip_tk is None:
+            tip_tk = _latest_package_for(root, sid)
+        if tip_tk:
+            ps = _package_successor(root, tip_tk)
+            if ps:
+                succ = ps   # the chain tip's launched successor displaces the journal's
+            m = _pkg_json(root, tip_tk, "manifest.json")
+            pf = _parse_iso_utc(m.get("created_at") or "") if isinstance(m, dict) else None
+            if pf is not None and (floor is None or pf > floor):
+                floor = pf
+    if succ and _source_active_after(path, floor):
+        return None
+    return succ
 
 
 def _registry_live_started_at(session_id, registry_dir=None):
@@ -1155,7 +1285,9 @@ def _picked_up_by_uncached(path, proj_dir, registry_dir=None):
     1. resumed_after_kill (by_sid = the live registry session's sessionId; how="resumed")
     2. marks file (how="marked")
     3. newer transcript with this transcript's last uuid (how="continued")
-    4. free-agents lineage journal launch whose source is this sid (how="takeover")
+    4. active takeover of this sid — newest journal wall->launch pair, SUPERSEDED
+       chain tip, launched takeover packages — unsuppressed only when the source
+       shows no activity after the takeover (how="takeover")
     """
     sid = _sid_of(path)
     info = classify(path)
@@ -1180,10 +1312,10 @@ def _picked_up_by_uncached(path, proj_dir, registry_dir=None):
     if cont_sid:
         return (cont_sid, "continued")
 
-    # 4. takeover journal
+    # 4. takeover journal + takeover packages (0.10.2: stale takeovers no longer suppress)
     journal_root, _ = _lineage_journal_root()
     if journal_root:
-        succ_sid, _ = _find_takeover_successor(journal_root, sid)
+        succ_sid = _resolve_takeover(path, journal_root, sid)
         if succ_sid:
             return (succ_sid, "takeover")
 
