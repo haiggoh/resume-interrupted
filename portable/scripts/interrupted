@@ -26,6 +26,7 @@ SELF=$0
 _hops=0
 while [ -L "$SELF" ] && [ "$_hops" -lt 10 ]; do
   _hops=$((_hops+1))
+  case $SELF in */*) _dir=${SELF%/*} ;; *) _dir=. ;; esac
   if command -v readlink >/dev/null 2>&1; then
     LINK=$(readlink "$SELF")
   else
@@ -37,8 +38,7 @@ while [ -L "$SELF" ] && [ "$_hops" -lt 10 ]; do
   fi
   case $LINK in
     /*) SELF=$LINK ;;
-    */*) SELF=${SELF%/*}/$LINK ;;
-    *) SELF=$LINK ;;
+    *)  SELF=$_dir/$LINK ;;   # bare or relative target: join the LINK's directory, never drop it
   esac
 done
 case $SELF in

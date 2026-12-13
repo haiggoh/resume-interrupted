@@ -41,6 +41,19 @@ mkdir -p "$T/broken"
 cp "$ROOT/bin/interrupted" "$T/broken/interrupted"
 probe broken-install "sh '$T/broken/interrupted' --help"
 
+# Bare RELATIVE symlink target: a link in the door's own dir pointing at the real wrapper by
+# bare name (`ln -s interrupted .t-interrupted-link`), invoked by ABSOLUTE path. The chase
+# must join the link's directory; the old `*) SELF=$LINK ;;` case dropped it, so ROOT came
+# from the caller's CWD and a valid install degraded to the door-kit guard reason. A valid
+# install must print the PYTHON reason, not the guard's.
+ln -s interrupted "$ROOT/bin/.t-interrupted-link"
+BARE_OUT=$(floor-sandbox.sh macos "$STEPS" --probe "sh '$ROOT/bin/.t-interrupted-link' --help" 2>/dev/null | tail -1)
+rm -f "$ROOT/bin/.t-interrupted-link"
+case $BARE_OUT in
+  REASON*Python*) printf 'ok   bare-rel-link: %s\n' "$BARE_OUT" ;;
+  *) printf 'FAIL bare-rel-link: expected the Python reason, got: %s\n' "$BARE_OUT"; fail=1 ;;
+esac
+
 rm -f "$STEPS"
 if [ "$fail" -eq 0 ]; then
   echo "all doors WORKS/REASON at the base floor"
