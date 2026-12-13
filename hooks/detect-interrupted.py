@@ -925,37 +925,51 @@ def _find_takeover_successor(root, source_sid):
     Returns (successor_sid, journal_root_sid, wall_event) or (None, None, None).
     (0.10.2) the FIRST pair used to win; on an append-only journal that is the
     OLDEST takeover, so a dead successor stayed the named driver after newer
-    takeovers launched (d2736f10 reported 42b0315d instead of live 07358ddf)."""
-    best = None   # (wall_ts_epoch or -1.0, succ, journal_sid, wall_ev)
+    takeovers launched (d2736f10 reported 42b0315d instead of live 07358ddf).
+    Launches pair with their wall by tk; a tk-less wall (legacy fixture shape)
+    pairs with the most recent such wall."""
+    best = None   # (wall_ts_epoch or -1.0, seq, succ, journal_sid, wall_ev)
+    seq = 0
     try:
         for fname in sorted(os.listdir(root)):
             if not fname.endswith(".jsonl"):
                 continue
             journal_sid = fname[:-6]
-            wall_ev = None
+            pending = {}      # tk -> wall event (walls of source_sid carrying tk)
+            last_wall = None  # most recent tk-less wall of source_sid (legacy shape)
             for ev in _read_lineage_journal(root, journal_sid):
+                seq += 1
                 if ev.get("kind") == "wall" and ev.get("sid") == source_sid:
-                    wall_ev = ev
-                elif wall_ev is not None and ev.get("kind") == "launch":
+                    if ev.get("tk"):
+                        pending[ev["tk"]] = ev
+                    else:
+                        last_wall = ev
+                elif ev.get("kind") == "launch":
                     succ = ev.get("successor")
                     if not succ:
                         continue
+                    ltk = ev.get("tk")
+                    wall_ev = pending.pop(ltk, None) if ltk else None
+                    if wall_ev is None:
+                        wall_ev = last_wall   # legacy fixture shape: tk-less wall
+                    if wall_ev is None:
+                        continue
                     ts = _parse_iso_utc(wall_ev.get("ts"))
                     key = ts.timestamp() if ts is not None else -1.0
-                    if best is None or key >= best[0]:
-                        best = (key, succ, journal_sid, wall_ev)
+                    if best is None or (key, seq) >= (best[0], best[1]):
+                        best = (key, seq, succ, journal_sid, wall_ev)
     except Exception:
         pass
     if best is None:
         return None, None, None
-    return best[1], best[2], best[3]
+    return best[2], best[3], best[4]
 
 
 def _takeover_root_of(journal_root):
     """The takeover root owning journal_root (producer shape <root>/lineage/), else
     None for a bare lineage dir (test override) — then no tk-* packages exist."""
-    if journal_root and os.path.basename(journal_root) == "lineage":
-        return os.path.dirname(journal_root)
+    if journal_root and os.path.basename(os.path.normpath(journal_root)) == "lineage":
+        return os.path.dirname(os.path.normpath(journal_root))
     return None
 
 
@@ -983,6 +997,8 @@ def _superseded_chain_tip(root, tk_id, max_hops=25):
         if not cur or cur in seen:
             return None
         seen.add(cur)
+        if not os.path.isdir(os.path.join(root, cur)):
+            return None
         nxt = (_pkg_read(root, cur, "SUPERSEDED") or "").strip()
         if not nxt:
             return cur
@@ -1041,9 +1057,12 @@ def _source_active_after(path, floor_dt):
         if role == "user":
             content = m.get("content")
             items = content if isinstance(content, list) else []
-            if any(isinstance(i, dict) and i.get("type") == "tool_result" for i in items):
-                continue
-            return True
+            for i in items:
+                if isinstance(i, dict) and i.get("type") == "text":
+                    t = (i.get("text") or "").strip()
+                    if t and not t.startswith("<local-command-stdout>"):
+                        return True
+            continue
         if role == "assistant" and not rec.get("isApiErrorMessage") and not rec.get("apiErrorStatus"):
             return True
     return False
@@ -1067,6 +1086,12 @@ def _resolve_takeover(path, journal_root, sid):
                 succ = ps   # the chain tip's launched successor displaces the journal's
             m = _pkg_json(root, tip_tk, "manifest.json")
             pf = _parse_iso_utc(m.get("created_at") or "") if isinstance(m, dict) else None
+            if pf is None:
+                try:   # no parseable created_at: the package dir mtime is the floor
+                    pf = datetime.datetime.fromtimestamp(
+                        os.path.getmtime(os.path.join(root, tip_tk)), datetime.timezone.utc)
+                except OSError:
+                    pf = None
             if pf is not None and (floor is None or pf > floor):
                 floor = pf
     if succ and _source_active_after(path, floor):

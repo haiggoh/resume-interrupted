@@ -2073,9 +2073,11 @@ def _tk_root_with_journal(root_sid, events):
 def _tk_pkg(root, tk_id, src_sid, created_at, succ=None, superseded_by=None):
     d = os.path.join(root, tk_id)
     os.makedirs(d, exist_ok=True)
+    man = {"source": {"session_id": src_sid}}
+    if created_at:
+        man["created_at"] = created_at
     with open(os.path.join(d, "manifest.json"), "w") as fh:
-        fh.write(json.dumps({"created_at": created_at,
-                             "source": {"session_id": src_sid}}))
+        fh.write(json.dumps(man))
     if succ:
         with open(os.path.join(d, "launch.json"), "w") as fh:
             fh.write(json.dumps({"successor_session_id": succ, "launched_at": created_at}))
@@ -2163,6 +2165,86 @@ _tk_pkg(root, "tk-Z", "pkgonly-6402", _isots(_T10_KILL_TS - 30), succ="succ-Z-64
 d = proj_with([("pkgonly-6402.jsonl", KILL_TS, int(_T10_KILL_TS))])
 check(detect.picked_up_by(os.path.join(d, "pkgonly-6402.jsonl"), d, REG) == ("succ-Z-6403", "takeover"),
       "stale: launched takeover package binds without a journal launch event")
+
+# (6) interleaved multi-session journal: a launch pairs with ITS OWN wall (by tk)
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+_tk_root_with_journal("rootI-6501", [
+    {"kind": "wall", "sid": "sessA-6502", "ts": _isots(_T10_KILL_TS - 30), "tk": "tk-A", "line": 10},
+    {"kind": "wall", "sid": "sessB-6503", "ts": _isots(_T10_KILL_TS - 10), "tk": "tk-B", "line": 20},
+    {"kind": "launch", "tk": "tk-A", "successor": "succA-6504", "ts": _isots(_T10_KILL_TS)},
+    {"kind": "launch", "tk": "tk-B", "successor": "succB-6505", "ts": _isots(_T10_KILL_TS + 30)},
+])
+d = proj_with([("sessA-6502.jsonl", KILL_TS, int(_T10_KILL_TS))])
+check(detect.picked_up_by(os.path.join(d, "sessA-6502.jsonl"), d, REG) == ("succA-6504", "takeover"),
+      "stale: a launch pairs with its own wall (tk), not the last wall seen")
+
+# (7) revival by a USER PROMPT alone (no assistant reply) still unsuppresses
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+W7 = _T10_KILL_TS - 600
+_tk_root_with_journal("rootU-6601", [
+    {"kind": "wall", "sid": "urev-6602", "ts": _isots(W7), "tk": "tk-u", "line": 50},
+    {"kind": "launch", "tk": "tk-u", "successor": "succ-u-6603", "ts": _isots(W7 + 60)},
+])
+urev = [dict(U("do it"), timestamp=_isots(W7 - 120), uuid="u-1"),
+        dict(A("working"), timestamp=_isots(W7 - 60), uuid="u-2"),
+        dict(AS_(KILL429, 429), timestamp=_isots(W7), uuid="u-3"),
+        dict(U("am I revived?"), timestamp=_isots(W7 + 120), uuid="u-4"),
+        dict(LP("am I revived?"), timestamp=_isots(W7 + 120))]
+d = proj_with([("urev-6602.jsonl", urev, int(_T10_KILL_TS))])
+check(detect.picked_up_by(os.path.join(d, "urev-6602.jsonl"), d, REG) is None,
+      "stale: a post-wall user prompt alone unsuppresses")
+
+# (8) a user record MIXING text + tool_result still counts as activity
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+W8 = _T10_KILL_TS - 600
+_tk_root_with_journal("rootM-6701", [
+    {"kind": "wall", "sid": "mix-6702", "ts": _isots(W8), "tk": "tk-m", "line": 50},
+    {"kind": "launch", "tk": "tk-m", "successor": "succ-m-6703", "ts": _isots(W8 + 60)},
+])
+mix = [dict(U("do it"), timestamp=_isots(W8 - 120), uuid="m-1"),
+       dict(A("working"), timestamp=_isots(W8 - 60), uuid="m-2"),
+       dict(AS_(KILL429, 429), timestamp=_isots(W8), uuid="m-3"),
+       {"type": "user", "timestamp": _isots(W8 + 120), "uuid": "m-4",
+        "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "x", "content": "ok"},
+            {"type": "text", "text": "still here"}]}},
+       dict(LP("do it"), timestamp=_isots(W8 + 120))]
+d = proj_with([("mix-6702.jsonl", mix, int(_T10_KILL_TS))])
+check(detect.picked_up_by(os.path.join(d, "mix-6702.jsonl"), d, REG) is None,
+      "stale: a user record mixing text + tool_result still counts as activity")
+
+# (9) cross-session SUPERSEDED chain: the tip's successor wins even when its manifest names another source
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+W9 = _T10_KILL_TS - 600
+root = _tk_root_with_journal("rootX-6801", [
+    {"kind": "wall", "sid": "xs-6802", "ts": _isots(W9), "tk": "tk-A", "line": 10},
+    {"kind": "launch", "tk": "tk-A", "successor": "succ-A-6803", "ts": _isots(W9 + 60)},
+])
+_tk_pkg(root, "tk-A", "xs-6802", _isots(W9), succ="succ-A-6803", superseded_by="tk-X")
+_tk_pkg(root, "tk-X", "OTHER-6899", _isots(_T10_KILL_TS - 30), succ="succ-X-6804")
+d = proj_with([("xs-6802.jsonl", KILL_TS, int(_T10_KILL_TS))])
+check(detect.picked_up_by(os.path.join(d, "xs-6802.jsonl"), d, REG) == ("succ-X-6804", "takeover"),
+      "stale: cross-session SUPERSEDED chain tip's launched successor wins")
+
+# (10) package-only with no created_at: the package dir mtime is the staleness floor
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+W10 = _T10_KILL_TS - 600
+root = _tk_root_with_journal("rootT-6901", [])
+pd = _tk_pkg(root, "tk-M", "mt-6902", None, succ="succ-M-6903")
+os.utime(pd, (W10, W10))
+mrev = [dict(U("do it"), timestamp=_isots(W10 - 120), uuid="t-1"),
+        dict(A("working"), timestamp=_isots(W10 - 60), uuid="t-2"),
+        dict(AS_(KILL429, 429), timestamp=_isots(W10), uuid="t-3"),
+        dict(U("revived"), timestamp=_isots(W10 + 120), uuid="t-4"),
+        dict(LP("revived"), timestamp=_isots(W10 + 120))]
+d = proj_with([("mt-6902.jsonl", mrev, int(_T10_KILL_TS))])
+check(detect.picked_up_by(os.path.join(d, "mt-6902.jsonl"), d, REG) is None,
+      "stale: package dir mtime floors staleness when manifest created_at is missing")
 
 print("\n%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)
