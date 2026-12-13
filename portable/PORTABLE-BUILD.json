@@ -119,11 +119,11 @@
     "lib/door/door-uv.sh": "39f650fd9615b1312ce767b657d6d80596d89dca4919b109967918e47551eeb9",
     "lib/door/door.sh": "201756023b6f6f489c66aada975f29ab7f9c244fd1d2e8fdaee66285ad076aaf",
     "lib/door/needs": "474ff562ee1a34a3563f1cc8020903cf79dce4ee19dfd9d6974de531b4cbfafa",
-    "scripts/interrupted": "6caa664c21bc333b58a9a21a762e959e1d443f44763ca7cac6f830bdfb19fcc5",
+    "scripts/interrupted": "ba19cf81e2aee3c5fbcbd60eff1e8c74a80f6c642b407e998b7e180b399237d5",
     "skills/resume-interrupted/SKILL.md": "5aae6272c320c1c16de72ed944fe8e5ac1263c06438b0f965ecf73cd3582a686"
   },
   "schema": "haiggoh-portable-build/1",
-  "source_commit": "e9810b950fea4787228e1ecc47a108fc0dd653ef",
+  "source_commit": "97689614c523f0bbc45da7ea36bd99cd183dba5e",
   "source_repo": "haiggoh/resume-interrupted",
   "transform_version": "1"
 }
