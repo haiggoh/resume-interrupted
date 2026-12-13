@@ -2053,5 +2053,116 @@ check("Read-only throughout" not in _src.split('"""')[1],
 check("Read-only except `mark-picked-up`" in _src,
       "hardening: CLI_USAGE states the one writable exception")
 
+# --- stale-takeover suppression (waypoint resume-interrupted-stale, 2026-12-13) ---------
+# Real case: d2736f10 was taken over three times; the detector returned the FIRST
+# wall->launch pair (dead successor 42b0315d) instead of the newest (live 07358ddf),
+# and never checked whether the source kept working after the takeover.
+print("\n== stale takeover suppression (resume-interrupted-stale) ==")
+
+
+def _tk_root_with_journal(root_sid, events):
+    root = tempfile.mkdtemp()
+    os.makedirs(os.path.join(root, "lineage"))
+    os.environ["FA_TAKEOVER_DIR"] = root
+    with open(os.path.join(root, "lineage", root_sid + ".jsonl"), "w") as fh:
+        for ev in events:
+            fh.write(json.dumps(ev) + "\n")
+    return root
+
+
+def _tk_pkg(root, tk_id, src_sid, created_at, succ=None, superseded_by=None):
+    d = os.path.join(root, tk_id)
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "manifest.json"), "w") as fh:
+        fh.write(json.dumps({"created_at": created_at,
+                             "source": {"session_id": src_sid}}))
+    if succ:
+        with open(os.path.join(d, "launch.json"), "w") as fh:
+            fh.write(json.dumps({"successor_session_id": succ, "launched_at": created_at}))
+    if superseded_by:
+        with open(os.path.join(d, "SUPERSEDED"), "w") as fh:
+            fh.write(superseded_by + "\n")
+    return d
+
+
+# (1) the NEWEST wall->launch pair wins, not the first
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+T0 = _T10_KILL_TS - 7200
+_tk_root_with_journal("rootN-6001", [
+    {"kind": "wall", "sid": "multi-6002", "ts": _isots(T0), "tk": "tk-old", "line": 100},
+    {"kind": "launch", "tk": "tk-old", "successor": "succ-old-6003", "ts": _isots(T0 + 60)},
+    {"kind": "wall", "sid": "multi-6002", "ts": _isots(_T10_KILL_TS - 60), "tk": "tk-new", "line": 200},
+    {"kind": "launch", "tk": "tk-new", "successor": "succ-new-6004", "ts": _isots(_T10_KILL_TS)},
+])
+d = proj_with([("multi-6002.jsonl", KILL_TS, int(_T10_KILL_TS))])
+check(detect.picked_up_by(os.path.join(d, "multi-6002.jsonl"), d, REG) == ("succ-new-6004", "takeover"),
+      "stale: NEWEST wall->launch pair wins, not the first")
+
+# (2) source activity AFTER the newest wall unsuppresses (offered as a candidate)
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+W = _T10_KILL_TS - 600
+_tk_root_with_journal("rootS-6101", [
+    {"kind": "wall", "sid": "rev-6102", "ts": _isots(W), "tk": "tk-r", "line": 50},
+    {"kind": "launch", "tk": "tk-r", "successor": "succ-r-6103", "ts": _isots(W + 60)},
+])
+revive = [dict(U("do it"), timestamp=_isots(W - 120), uuid="r-1"),
+          dict(A("working"), timestamp=_isots(W - 60), uuid="r-2"),
+          dict(AS_(KILL429, 429), timestamp=_isots(W), uuid="r-3"),
+          dict(U("back again"), timestamp=_isots(W + 120), uuid="r-4"),
+          dict(A("still here"), timestamp=_isots(W + 180), uuid="r-5"),
+          dict(AS_(KILL429, 429), timestamp=_isots(W + 240), uuid="r-6"),
+          dict(LP("back again"), timestamp=_isots(W + 240))]
+d = proj_with([("rev-6102.jsonl", revive, int(_T10_KILL_TS))])
+check(detect.picked_up_by(os.path.join(d, "rev-6102.jsonl"), d, REG) is None,
+      "stale: source activity after the newest wall unsuppresses")
+doc = json.loads(launch(["list", "--dir", d, "--json"])[0])
+row = [i for i in doc["items"] if i["session_id"] == "rev-6102"]
+check(len(row) == 1 and not row[0].get("picked_up_by"),
+      "stale: unsuppressed session appears in --json with no picked_up_by")
+
+# (3) trailing kill/tool_result records after the wall do NOT unsuppress (2146->2151 shape)
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+W3 = _T10_KILL_TS - 600
+_tk_root_with_journal("rootD-6201", [
+    {"kind": "wall", "sid": "death-6202", "ts": _isots(W3), "tk": "tk-d", "line": 100},
+    {"kind": "launch", "tk": "tk-d", "successor": "succ-d-6203", "ts": _isots(W3 + 60)},
+])
+death = [dict(U("do it"), timestamp=_isots(W3 - 120), uuid="d-1"),
+         dict(A("working"), timestamp=_isots(W3 - 60), uuid="d-2"),
+         dict(AS_(KILL429, 429), timestamp=_isots(W3), uuid="d-3"),
+         {"type": "user", "timestamp": _isots(W3 + 5), "uuid": "d-4",
+          "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "x", "content": "ok"}]}},
+         dict(AS_(KILL429, 429), timestamp=_isots(W3 + 10), uuid="d-5"),
+         dict(LP("do it"), timestamp=_isots(W3 + 10))]
+d = proj_with([("death-6202.jsonl", death, int(_T10_KILL_TS))])
+check(detect.picked_up_by(os.path.join(d, "death-6202.jsonl"), d, REG) == ("succ-d-6203", "takeover"),
+      "stale: trailing kill/tool_result records after the wall do NOT unsuppress")
+
+# (4) a SUPERSEDED takeover dir yields to the chain tip's launched successor
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+W4 = _T10_KILL_TS - 600
+root = _tk_root_with_journal("rootC-6301", [
+    {"kind": "wall", "sid": "chain-6302", "ts": _isots(W4), "tk": "tk-A", "line": 10},
+    {"kind": "launch", "tk": "tk-A", "successor": "succ-A-6303", "ts": _isots(W4 + 60)},
+])
+_tk_pkg(root, "tk-A", "chain-6302", _isots(W4), succ="succ-A-6303", superseded_by="tk-B")
+_tk_pkg(root, "tk-B", "chain-6302", _isots(_T10_KILL_TS - 30), succ="succ-B-6304")
+d = proj_with([("chain-6302.jsonl", KILL_TS, int(_T10_KILL_TS))])
+check(detect.picked_up_by(os.path.join(d, "chain-6302.jsonl"), d, REG) == ("succ-B-6304", "takeover"),
+      "stale: SUPERSEDED chain tip's launched successor wins")
+
+# (5) a launched takeover PACKAGE binds even when the journal has no launch event
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+root = _tk_root_with_journal("rootP-6401", [])
+_tk_pkg(root, "tk-Z", "pkgonly-6402", _isots(_T10_KILL_TS - 30), succ="succ-Z-6403")
+d = proj_with([("pkgonly-6402.jsonl", KILL_TS, int(_T10_KILL_TS))])
+check(detect.picked_up_by(os.path.join(d, "pkgonly-6402.jsonl"), d, REG) == ("succ-Z-6403", "takeover"),
+      "stale: launched takeover package binds without a journal launch event")
+
 print("\n%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)
