@@ -2666,5 +2666,87 @@ out_tail_json = json.loads(launch(["tail", "tail-sid-9601", "--dir", d, "--json"
 check(out_tail_json.get("session_id") == "tail-sid-9601",
       "T2: tail --json still carries the full session id")
 
+# ==============================================================================
+# Task 3 (v0.10.4, plan): G9 unlaunched — hook golden + chain-tip negatives
+# Task 4 (v0.10.4, plan): G3 lineage-tip candidate + fork-behaviour documentation
+# ==============================================================================
+print("\n== Task 3/4 (v0.10.4): G9 unlaunched golden, chain-tip negatives, G3 candidate ==")
+
+# (T3-1) old wall with NO launch and NO package -> unlaunched -> _emit_auto line + resume
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+root = _tk_root_with_journal("rootU-9701", [
+    {"kind": "wall", "sid": "src-ul-9702", "ts": _isots(_T10_KILL_TS - 30), "tk": "tk-ul", "line": 50},
+])
+d = proj_with([("src-ul-9702.jsonl", KILL_TS, OLD_MT)])
+out = run([], stdin=HOOKIN(d))
+o = json.loads(out) if out.strip() else {}
+banner = o.get("systemMessage", "")
+check("no successor was ever launched" in banner and "claude --resume src-ul-9702" in banner,
+      "T3 hook: unlaunched wall -> _emit_auto renders the unowned-work line + full-sid resume")
+
+# (T3-2) older pair + newer OLD unlaunched wall, old successor still live at the chain
+#        tip (not superseded, has successor) -> effective, NOT unlaunched
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+root = _tk_root_with_journal("rootU-9801", [
+    {"kind": "wall", "sid": "src-ul2-9802", "ts": _isots(_T10_KILL_TS - 7200), "tk": "tk-old2", "line": 10},
+    {"kind": "launch", "tk": "tk-old2", "successor": "succ-old2-9803", "ts": _isots(_T10_KILL_TS - 7100)},
+    {"kind": "wall", "sid": "src-ul2-9802", "ts": _isots(_T10_KILL_TS - 60), "tk": "tk-new2", "line": 50},
+])
+_tk_pkg(root, "tk-old2", "src-ul2-9802", _isots(_T10_KILL_TS - 7200), succ="succ-old2-9803")
+_t10_reg("succ-old2-9803", _T10_NOW_MS)
+d = proj_with([("src-ul2-9802.jsonl", KILL_TS, OLD_MT),
+              ("succ-old2-9803.jsonl", WORK_SUCC, OLD_MT)])
+out = _out(os.path.join(d, "src-ul2-9802.jsonl"), d)
+check(out[0] != "unlaunched" and out[1] == "succ-old2-9803",
+      "T3: newer unlaunched wall but live older successor at the chain tip -> NOT unlaunched "
+      "(the source worked after the old floor, so its outcome is stale — the plan's "
+      "none->stale->unlaunched->effective->failed precedence)")
+
+# (T4-1) chain: dead successor that itself was interrupted IS the recommended row,
+#        with the lineage label; the source appears in --json with its outcome
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+root = _tk_root_with_journal("rootC-9901", [
+    {"kind": "wall", "sid": "src-chain-9902", "ts": _isots(_T10_KILL_TS - 30), "tk": "tk-c", "line": 50},
+    {"kind": "launch", "tk": "tk-c", "successor": "succ-chain-9903", "ts": _isots(_T10_KILL_TS - 29)},
+])
+_tk_pkg(root, "tk-c", "src-chain-9902", _isots(_T10_KILL_TS - 30), succ="succ-chain-9903")
+SUCC_KILL = [dict(U("continue"), timestamp=_isots(_T10_KILL_TS - 20), uuid="c-1"),
+             dict(A("working on the handoff"), timestamp=_isots(_T10_KILL_TS - 10), uuid="c-2"),
+             dict(AS_(KILL429, 429), timestamp=_isots(_T10_KILL_TS), uuid="c-3"),
+             dict(LP("continue"), timestamp=_isots(_T10_KILL_TS))]
+d = proj_with([("src-chain-9902.jsonl", KILL_TS, OLD_MT),
+              ("succ-chain-9903.jsonl", SUCC_KILL, int(time.time()))])
+out = run([], stdin=HOOKIN(d))
+o = json.loads(out) if out.strip() else {}
+banner = o.get("systemMessage", "")
+ctx = o.get("hookSpecificOutput", {}).get("additionalContext", "")
+check("Takeover lineage" in banner and "src-chain-9902"[:8] in banner,
+      "T4 hook: the dead successor is offered with its lineage label")
+doc_out = launch(["list", "--include-picked-up", "--dir", d, "--json"])[0]
+doc = json.loads(doc_out) if doc_out.strip() else {"items": []}
+src_item = next((i for i in doc["items"] if i["session_id"] == "src-chain-9902"), None)
+succ_item = next((i for i in doc["items"] if i["session_id"] == "succ-chain-9903"), None)
+check(succ_item is not None and succ_item.get("recommended"),
+      "T4: --json marks the dead successor as recommended")
+check(src_item is not None and src_item.get("picked_up_by", {}).get("how") == "takeover"
+      and src_item.get("takeover_outcome") == "effective",
+      "T4: the source is listed with picked_up_by takeover + outcome effective")
+
+# (T4-2) fork behaviour documented (PARKED item): a copied transcript sharing the tail
+#        uuid counts as "continued" today — resumed-first ordering is the mitigation
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+d = proj_with([("src-fork-9951.jsonl", KILL_TS, OLD_MT)])
+fork = os.path.join(d, "fork-9952.jsonl")
+with open(fork, "w") as fh:
+    for r in KILL_TS:
+        fh.write(json.dumps(r) + "\n")
+os.utime(fork, (int(time.time()), int(time.time())))
+check(detect.picked_up_by(os.path.join(d, "src-fork-9951.jsonl"), d, REG) == ("fork-9952", "continued"),
+      "T4: fork sharing the tail uuid reads as continued today (parked caveat documented)")
+
 print("\n%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)
