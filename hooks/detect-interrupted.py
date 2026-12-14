@@ -1405,9 +1405,134 @@ def _resumed_idle_sessions(proj, current_sid=None, mtime_floor=None):
     return out
 
 
+def _stall_grace_s():
+    """The dead-man grace, mirroring fa_lineage.stall_grace_s (hold cap + 120 s) with a
+    30-minute floor: free-lane turns legitimately run ~20 min, so a small grace false-fires
+    on healthy drivers. A set-but-invalid FA_HOLD_CAP_S aborts loudly (ValueError)."""
+    cap = 600
+    raw = os.environ.get("FA_HOLD_CAP_S")
+    if raw:
+        try:
+            cap = int(raw)
+        except ValueError:
+            raise ValueError("FA_HOLD_CAP_S must be a positive integer, got %r" % raw) from None
+        if cap <= 0:
+            raise ValueError("FA_HOLD_CAP_S must be a positive integer, got %r" % raw) from None
+    return max(cap, 1800) + 120
+
+
+def _stalled_driver_note(proj, registry_dir=None):
+    """G7: one side-note line when the active takeover driver is alive but has done nothing
+    since its process started, past the dead-man grace (mirrors fa_lineage.driver_stalled
+    read-only — the plugin must work with free-agents absent). None otherwise; never a
+    candidate by itself."""
+    journal_root, _ = _lineage_journal_root()
+    if not journal_root:
+        return None
+    for f in _prior_files(proj, ""):
+        info = classify(f)
+        if not info["interrupted"] or _headless(info):
+            continue
+        out = _outcome_safe(f, proj, registry_dir)
+        if out[0] != "effective" or not out[1]:
+            continue
+        succ = out[1]
+        started_ms = _registry_live_started_at(succ, registry_dir)
+        if started_ms is None:
+            continue  # not a live driver
+        sp = _transcript_for_sid(succ, proj)
+        if not sp or not idle_since(sp, started_ms):
+            continue
+        if (time.time() * 1000 - started_ms) < _stall_grace_s() * 1000:
+            continue  # inside the grace: a long turn reads as idle
+        return ("driver %s is alive but idle since %s — the lineage may be unwatched; "
+                "check it before resuming anything."
+                % (succ[:8], datetime.datetime.fromtimestamp(started_ms / 1000).strftime("%H:%M")))
+    return None
+
+
+def _hold_delta_notes(proj):
+    """G10/G11: side-note lines, information only — repair is free-agents' business.
+    A hold past its cap with no release/cancel, and a terminal delta never acked."""
+    journal_root, _ = _lineage_journal_root()
+    if not journal_root:
+        return []
+    out = []
+    now = datetime.datetime.now(datetime.timezone.utc)
+    try:
+        names = [n for n in os.listdir(journal_root) if n.endswith(".jsonl")]
+    except OSError:
+        return []
+    for fname in names:
+        events = _read_lineage_journal(journal_root, fname[:-6])
+        closed = {e.get("tk") for e in events if e.get("kind") in ("released", "cancelled")}
+        for e in events:
+            cap_at = _parse_iso_utc(e.get("cap_at"))
+            if (e.get("kind") == "held" and e.get("tk") and e.get("tk") not in closed
+                    and cap_at is not None and now > cap_at):
+                out.append("a takeover hold for %s expired at %s with no launch — the wall "
+                           "may be unowned." % (str(e.get("sid", ""))[:8], e.get("cap_at")))
+        acks = {e.get("delta_id") for e in events if e.get("kind") == "ack"}
+        for e in events:
+            if (e.get("kind") == "delta" and e.get("delta_id") not in acks
+                    and e.get("what") in ("standdown", "handover", "resume", "delta")):
+                out.append("successor %s never acked the last handoff delta (%s)."
+                           % (str(e.get("to", ""))[:8], e.get("what", "delta")))
+    return out
+
+
+FOREIGN_GAP_WINDOW_S = 48 * 3600
+# Work cap on the hook-path cross-project scan: classify parses whole transcripts, so the
+# in-window file count is bounded (the 120 s startup ceiling is a hard constraint).
+FOREIGN_GAP_SCAN_MAX_FILES = 400
+
+
+def _foreign_gap_scan(proj, now=None, window_s=FOREIGN_GAP_WINDOW_S):
+    """G8-as-a-constraint: ONE bounded extra pass over OTHER project dirs (the hook path
+    only; the CLI keeps full --all-projects walks). Returns (path, pdir, info) for the
+    newest interrupted, unowned, in-window session, or None. mtime ties resolve to the
+    lexicographically smallest project path. The 120 s ceiling this replaces is a
+    measurement-of-record claim; the fixture's < 5 s assertion is a proxy only."""
+    now = time.time() if now is None else now
+    root = _projects_root()
+    try:
+        dirs = sorted(os.listdir(root))
+    except OSError:
+        return None
+    best = None
+    classified = 0
+    for name in dirs:
+        pdir = os.path.join(root, name)
+        if os.path.normpath(pdir) == os.path.normpath(proj) or not os.path.isdir(pdir):
+            continue
+        try:
+            files = [os.path.join(pdir, f) for f in os.listdir(pdir) if f.endswith(".jsonl")]
+        except OSError:
+            continue
+        for f in files:
+            mt = _safe_mtime(f)
+            if mt < now - window_s:
+                continue  # outside the recency window — not a recovery target
+            if classified >= FOREIGN_GAP_SCAN_MAX_FILES:
+                break   # work cap: startup latency is a hard constraint, not a best effort
+            classified += 1
+            info = classify(f)
+            if not info["interrupted"] or _headless(info) or not info["has_work"]:
+                continue
+            if session_live(_sid_of(f)) and not _terminal_kill(info):
+                continue
+            if picked_up_by(f, pdir):
+                continue
+            if best is None or mt > best[0] or (mt == best[0] and pdir < best[1]):
+                best = (mt, pdir, f, info)
+    if best is None:
+        return None
+    return (best[2], best[1], best[3])
+
+
 def _lineage_of_successor(sid):
     """(lineage_root, source_sid) when sid is a takeover SUCCESSOR in some lineage
-    journal, else None. The source is the last `wall` before the launch naming it."""
+    journal, else None. The source is the wall the launch pairs with (by tk)."""
     root, _ = _lineage_journal_root()
     if not root:
         return None
@@ -1975,7 +2100,7 @@ def _outcome_safe(path, proj_dir, registry_dir=None):
 
 
 def _emit_auto(path, info, others, idle_notes=None, lineage=None, continuing=None,
-               takeover=None):
+               takeover=None, extra_lines=None):
     ts = _session_time_str(path)
     d = _quote(info["dangling"])
     queued = queued_prompts(_records(path))
@@ -2047,6 +2172,7 @@ def _emit_auto(path, info, others, idle_notes=None, lineage=None, continuing=Non
     if lineage:
         lines.append("Takeover lineage: root %s — this session was the successor of %s."
                      % ((lineage[0] or "")[:8], (lineage[1] or "")[:8]))
+    lines.extend(extra_lines or [])
     lines.append(rule)
     banner = "\n".join(lines)
     # Name the cause the transcript actually recorded. The generic "usage-limit/API error"
@@ -2109,6 +2235,8 @@ def _emit_auto(path, info, others, idle_notes=None, lineage=None, continuing=Non
         ctx += (" This session belongs to a takeover lineage (root %s, source %s): do not "
                 "assume it is the sole successor — its source may have been resumed or have "
                 "taken back control." % ((lineage[0] or "")[:8], (lineage[1] or "")[:8]))
+    if extra_lines:
+        ctx += " " + " ".join(extra_lines)
     print(json.dumps({"systemMessage": banner,
                       "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}}))
 
@@ -2152,7 +2280,7 @@ def _emit_orphaned_queued_notes(groups, idle_notes=None):
 
 
 def _emit_lineage_taken_over(f, succ_sid, idle_notes=None, reason="limit-kill",
-                             succ_work=0, route=None, n_later=0):
+                             succ_work=0, route=None, n_later=0, extra_lines=None):
     """v0.10.4: the notice for an EFFECTIVELY taken-over session — two states only,
     alive-and-driving / ended-after-work (failed and unlaunched render in _emit_auto via
     its takeover kwarg, because those sources are candidates again). A route=="resume"
@@ -2199,6 +2327,7 @@ def _emit_lineage_taken_over(f, succ_sid, idle_notes=None, reason="limit-kill",
                      "option: fa-takeover takeback %s." % succ_sid[:8])
     for note in _idle_note_lines(idle_notes):
         lines.append(note)
+    lines.extend(extra_lines or [])
     lines.append(rule)
     ctx = ("⚡️ resume-interrupted: your most recent substantive session (%s) %s and a "
            "takeover driver (%s, %s) took over its work. Do not resume the killed "
@@ -2216,6 +2345,8 @@ def _emit_lineage_taken_over(f, succ_sid, idle_notes=None, reason="limit-kill",
                 % (fresh["kill_utc"].strftime("%Y-%m-%d %H:%M UTC"), succ_sid[:8]))
     if idle_notes:
         ctx += " Also: " + " ".join(_idle_note_lines(idle_notes))
+    if extra_lines:
+        ctx += " " + " ".join(extra_lines)
     print(json.dumps({"systemMessage": "\n".join(lines),
                       "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}}))
 
@@ -3027,6 +3158,24 @@ def _run_auto():
             return
         path, info = _recommended(proj, sid)
         idle = _resumed_idle_sessions(proj, sid)
+        # v0.10.4 side notes (Tasks 5-7): stalled-driver + hold/delta notes on every notice
+        # path; the bounded cross-project gap line only when the project pass found nothing.
+        extra_lines = []
+        try:
+            stalled = _stalled_driver_note(proj)
+        except ValueError as e:
+            _warn_once(_grace_warned, "resume-interrupted: %s" % e)
+            stalled = None
+        if stalled:
+            extra_lines.append(stalled)
+        extra_lines.extend(_hold_delta_notes(proj))
+        if not path:
+            fg = _foreign_gap_scan(proj)
+            if fg:
+                extra_lines.append("· Cross-project: %s (%s) is interrupted and unowned — "
+                                   "resume it with: claude --resume %s"
+                                   % (os.path.basename(fg[1]), _session_time_str(fg[0]),
+                                      _sid_of(fg[0])))
         if not path:
             # Full resume offer is suppressed (newest substantive session is clean, or every
             # interrupted one was already picked up). Priority: the takeover-lineage notice
@@ -3039,7 +3188,8 @@ def _run_auto():
                     succ_work = classify(sp)["work_count"]
                 _emit_lineage_taken_over(lin[0], lin[2], idle_notes=idle,
                                          reason=lin[1]["reason"], succ_work=succ_work,
-                                         route=lin[3], n_later=lin[5])
+                                         route=lin[3], n_later=lin[5],
+                                         extra_lines=extra_lines)
                 printed = True
                 return
             groups = _orphaned_queued_notes(proj, sid)
@@ -3057,7 +3207,8 @@ def _run_auto():
         _emit_auto(path, info, others, idle_notes=idle,
                    lineage=_lineage_of_successor(_sid_of(path)),
                    continuing=_continuing_label(path, proj),
-                   takeover=_outcome_safe(path, proj))
+                   takeover=_outcome_safe(path, proj),
+                   extra_lines=extra_lines)
         printed = True
     finally:
         _signal_done(sid, printed)

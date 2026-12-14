@@ -25,6 +25,12 @@ failed = 0
 # restoring the originals at the end of this file.
 _T_SAVE_FA = os.environ.pop("FA_TAKEOVER_DIR", None)
 _T_SAVE_STATE = os.environ.pop("RESUME_INTERRUPTED_STATE_DIR", None)
+# v0.10.4: the hook path's bounded foreign gap scan walks the projects root — pin it to an
+# empty temp dir for the whole suite (hook tests must never classify the LIVE corpus),
+# restored at the end alongside the other two.
+_T_SAVE_PROOT = os.environ.pop("RESUME_INTERRUPTED_PROJECTS_ROOT", None)
+os.environ["RESUME_INTERRUPTED_PROJECTS_ROOT"] = tempfile.mkdtemp()
+_PIN_ROOT = os.environ["RESUME_INTERRUPTED_PROJECTS_ROOT"]  # hook subprocesses never scan the live corpus
 os.environ["FA_TAKEOVER_DIR"] = tempfile.mkdtemp()
 os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
 
@@ -147,8 +153,12 @@ check(c["work_count"] == 1, "work_count returned alongside has_work")
 
 
 def run(argv, stdin=""):
+    env = dict(os.environ)
+    # v0.10.4: the hook path's bounded foreign gap scan must never classify the LIVE
+    # corpus in tests — force the empty pin root into every hook subprocess
+    env["RESUME_INTERRUPTED_PROJECTS_ROOT"] = _PIN_ROOT
     r = subprocess.run([sys.executable, SCRIPT] + argv, input=stdin,
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, env=env)
     return r.stdout
 
 
@@ -1565,6 +1575,32 @@ def _t10_reg(sid, started_ms):
     reg_entry("t10-%s.json" % sid, {"pid": MY_PID, "sessionId": sid, "startedAt": started_ms})
 
 
+def _boot_started_ms():
+    """A stable LIVE registry entry: pid 1's ps etime gives its start, so ps-start
+    matching holds for the whole suite however long the run lasts (pid 1 always exists)."""
+    try:
+        out = subprocess.run(["ps", "-o", "etime=", "-p", "1"],
+                             capture_output=True, text=True, timeout=5).stdout.strip()
+        days = 0
+        rest = out
+        if "-" in out:
+            days, rest = out.split("-", 1)
+            days = int(days)
+        parts = [int(x) for x in rest.split(":")]
+        while len(parts) < 3:
+            parts.insert(0, 0)
+        elapsed = days * 86400 + parts[-3] * 3600 + parts[-2] * 60 + parts[-1]
+        return (time.time() - elapsed) * 1000
+    except Exception:
+        return time.time() * 1000
+
+
+def _reg_live_pid1(sid):
+    """A registry entry for a genuinely live process with a stable, matchable start."""
+    reg_entry("live1-%s.json" % sid, {"pid": 1, "sessionId": sid,
+                                      "startedAt": _boot_started_ms()})
+
+
 def _t10_journal(root_sid, events):
     jd = tempfile.mkdtemp()
     os.environ["FA_TAKEOVER_DIR"] = jd
@@ -1969,7 +2005,8 @@ for k, v in (("XDG_STATE_HOME", _T10_XDG), ("RESUME_INTERRUPTED_STATE_DIR", _T10
         os.environ.pop(k, None)
     else:
         os.environ[k] = v
-for k, v in (("FA_TAKEOVER_DIR", _T_SAVE_FA), ("RESUME_INTERRUPTED_STATE_DIR", _T_SAVE_STATE)):
+for k, v in (("FA_TAKEOVER_DIR", _T_SAVE_FA), ("RESUME_INTERRUPTED_STATE_DIR", _T_SAVE_STATE),
+             ("RESUME_INTERRUPTED_PROJECTS_ROOT", _T_SAVE_PROOT)):
     if v is None:
         os.environ.pop(k, None)
     else:
@@ -2474,7 +2511,7 @@ root = _tk_root_with_journal("rootH-8701", [
      "ts": _isots(_T10_KILL_TS - 29), "route": "terminal"},
 ])
 _tk_pkg(root, "tk-ha", "src-halive-8702", _isots(_T10_KILL_TS - 30), succ="succ-alive-8703")
-_t10_reg("succ-alive-8703", _T10_NOW_MS)   # live process
+_reg_live_pid1("succ-alive-8703")   # live process (stable start across a long suite run)
 d = proj_with([("src-halive-8702.jsonl", KILL_TS, OLD_MT),
               ("succ-alive-8703.jsonl", WORK_SUCC, int(time.time()))])
 out = run([], stdin=HOOKIN(d))
@@ -2482,8 +2519,9 @@ o = json.loads(out) if out.strip() else {}
 banner = o.get("systemMessage", "")
 check("ALIVE and driving" in banner and "succ-alive-8703"[:8] in banner,
       "T1 hook: live driver -> ALIVE-and-driving notice naming the driver")
-check('Say "continue" to resume' not in banner and "claude --resume" not in banner,
-      "T1 hook: live driver -> the killed session is NOT offered for resume")
+check('Say "continue" to resume' not in banner and "claude --resume" not in banner
+      and "Cross-project" not in banner,
+      "T1 hook: live driver -> the killed session is NOT offered for resume (and no foreign-gap line leaks)")
 
 # (9) ended after work -> lead with the successor + full-sid resume command
 clear_reg()
@@ -2746,6 +2784,166 @@ with open(fork, "w") as fh:
 os.utime(fork, (int(time.time()), int(time.time())))
 check(detect.picked_up_by(os.path.join(d, "src-fork-9951.jsonl"), d, REG) == ("fork-9952", "continued"),
       "T4: fork sharing the tail uuid reads as continued today (parked caveat documented)")
+
+# ==============================================================================
+# Tasks 5-7 (v0.10.4, plan): G7 stalled-driver note, G10/G11 hold+delta notes,
+# G8-as-constraint bounded cross-project hook scan
+# ==============================================================================
+print("\n== Tasks 5-7 (v0.10.4): stalled driver / hold+delta notes / foreign gap scan ==")
+os.environ.pop("FA_HOLD_CAP_S", None)
+
+def _note(fn_name, *a):
+    fn = getattr(detect, fn_name, None)
+    return fn(*a) if fn is not None else None
+
+# (T5-1) effective takeover, driver alive but idle since its start past the grace -> note
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+root = _tk_root_with_journal("rootS-10001", [
+    {"kind": "wall", "sid": "src-stall-10002", "ts": _isots(_T10_KILL_TS - 30), "tk": "tk-s", "line": 50},
+    {"kind": "launch", "tk": "tk-s", "successor": "drv-stall-10003", "ts": _isots(_T10_KILL_TS - 29)},
+])
+_tk_pkg(root, "tk-s", "src-stall-10002", _isots(_T10_KILL_TS - 30), succ="drv-stall-10003")
+# records predate the pid-1 boot start, so the driver is legitimately idle since boot
+PRE_BOOT_TS = "2020-01-01T00:00:00.000Z"
+STALE_IDLE = [dict(U("continue"), timestamp=PRE_BOOT_TS, uuid="sd-1"),
+              dict(A("ack"), timestamp=PRE_BOOT_TS, uuid="sd-2"),
+              dict(LP("continue"), timestamp=PRE_BOOT_TS)]
+
+_reg_live_pid1("drv-stall-10003")   # live since boot, no work since -> well past any grace
+d = proj_with([("src-stall-10002.jsonl", KILL_TS, OLD_MT),
+              ("drv-stall-10003.jsonl", STALE_IDLE, OLD_MT)])
+note = _note("_stalled_driver_note", d, REG)
+check(note is not None and "drv-stall-10003"[:8] in note and "idle" in note,
+      "T5: driver alive but idle past max(FA_HOLD_CAP_S,1800)+120 grace -> side-note line")
+out = run([], stdin=HOOKIN(d))
+o = json.loads(out) if out.strip() else {}
+_hooktext = (o.get("systemMessage", "") + o.get("hookSpecificOutput", {}).get("additionalContext", ""))
+_sn = _note("_stalled_driver_note", d, REG)
+check(_sn is not None and _sn in _hooktext,
+      "T5 hook: the stalled-driver line reaches the notice output")
+
+# (T5-2) driver alive but with FRESH work after its start -> NO note (a long turn is not
+# a stall); the grace floor itself is the deterministic guarantee for the idle case)
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+root = _tk_root_with_journal("rootS-10101", [
+    {"kind": "wall", "sid": "src-stall2-10102", "ts": _isots(_T10_KILL_TS - 30), "tk": "tk-s2", "line": 50},
+    {"kind": "launch", "tk": "tk-s2", "successor": "drv-fresh-10103", "ts": _isots(_T10_KILL_TS - 29)},
+])
+_tk_pkg(root, "tk-s2", "src-stall2-10102", _isots(_T10_KILL_TS - 30), succ="drv-fresh-10103")
+FRESH_WORK = [dict(U("keep going"), timestamp=_isots(time.time() - 5), uuid="fw-1"),
+              dict(A("still working"), timestamp=_isots(time.time()), uuid="fw-2")]
+_reg_live_pid1("drv-fresh-10103")
+d = proj_with([("src-stall2-10102.jsonl", KILL_TS, OLD_MT),
+              ("drv-fresh-10103.jsonl", FRESH_WORK, OLD_MT)])
+check(_note("_stalled_driver_note", d, REG) is None,
+      "T5: live driver with fresh work after its start -> no note (a long turn is not a stall)")
+
+# (T5-3) driver idle only since THIS process started (< default grace) -> no note;
+#        the mutation battery flips this RED when the grace is cut below the process age
+def _proc_start_ms():
+    out = subprocess.run(["ps", "-o", "etime=", "-p", str(MY_PID)],
+                         capture_output=True, text=True, timeout=5).stdout.strip()
+    days = 0
+    rest = out
+    if "-" in out:
+        days, rest = out.split("-", 1)
+        days = int(days)
+    parts = [int(x) for x in rest.split(":")]
+    while len(parts) < 3:
+        parts.insert(0, 0)
+    return (time.time() - (days * 86400 + parts[-3] * 3600 + parts[-2] * 60 + parts[-1])) * 1000
+
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+root = _tk_root_with_journal("rootS-10201", [
+    {"kind": "wall", "sid": "src-stall3-10202", "ts": _isots(_T10_KILL_TS - 30), "tk": "tk-s3", "line": 50},
+    {"kind": "launch", "tk": "tk-s3", "successor": "drv-proc-10203", "ts": _isots(_T10_KILL_TS - 29)},
+])
+_tk_pkg(root, "tk-s3", "src-stall3-10202", _isots(_T10_KILL_TS - 30), succ="drv-proc-10203")
+reg_entry("proc-%s.json" % "drv-proc-10203",
+          {"pid": MY_PID, "sessionId": "drv-proc-10203", "startedAt": _proc_start_ms()})
+d = proj_with([("src-stall3-10202.jsonl", KILL_TS, OLD_MT),
+              ("drv-proc-10203.jsonl", STALE_IDLE, OLD_MT)])
+check(_note("_stalled_driver_note", d, REG) is None,
+      "T5: driver idle only since this process started (< default grace 1920 s) -> no note")
+
+# (T6) overdue hold + unacked terminal delta -> side-note lines; acked/cancelled -> none
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+held_ts = time.time() - 7200
+root = _tk_root_with_journal("rootH6-10201", [
+    {"kind": "wall", "sid": "src-h6-10202", "ts": _isots(held_ts - 30), "tk": "tk-h6", "line": 10},
+    {"kind": "held", "sid": "src-h6-10202", "tk": "tk-h6", "ts": _isots(held_ts),
+     "cap_at": _isots(held_ts + 600)},
+    {"kind": "delta", "to": "succ-h6-10203", "delta_id": "d1", "ts": _isots(held_ts - 10), "what": "standdown"},
+])
+d = proj_with([("src-h6-10202.jsonl", KILL_TS, OLD_MT)])
+notes = _note("_hold_delta_notes", d)
+notes = notes or []
+check(any("hold" in n and "expired" in n for n in notes),
+      "T6: held past cap_at with no release -> 'hold expired' note")
+check(any("never acked" in n and "succ-h6-10203"[:8] in n for n in notes),
+      "T6: terminal delta with no ack -> 'never acked' note")
+root = _tk_root_with_journal("rootH6-10301", [
+    {"kind": "wall", "sid": "src-h6b-10302", "ts": _isots(held_ts - 30), "tk": "tk-h6b", "line": 10},
+    {"kind": "held", "sid": "src-h6b-10302", "tk": "tk-h6b", "ts": _isots(held_ts), "cap_at": _isots(held_ts + 600)},
+    {"kind": "released", "tk": "tk-h6b", "ts": _isots(held_ts + 60)},
+    {"kind": "delta", "to": "succ-h6b-10303", "delta_id": "d9", "ts": _isots(held_ts - 10)},
+    {"kind": "ack", "sid": "succ-h6b-10303", "delta_id": "d9", "ts": _isots(held_ts - 5)},
+])
+d = proj_with([("src-h6b-10302.jsonl", KILL_TS, OLD_MT)])
+notes = _note("_hold_delta_notes", d) or []
+check(notes == [], "T6: released hold + acked delta -> no notes")
+
+# (T6-2) a hold whose cap_at is still in the future -> no note (mutation target)
+root = _tk_root_with_journal("rootH6-10401", [
+    {"kind": "wall", "sid": "src-h6c-10402", "ts": _isots(time.time() - 60), "tk": "tk-h6c", "line": 10},
+    {"kind": "held", "sid": "src-h6c-10402", "tk": "tk-h6c", "ts": _isots(time.time() - 30),
+     "cap_at": _isots(time.time() + 3600)},
+])
+d = proj_with([("src-h6c-10402.jsonl", KILL_TS, OLD_MT)])
+notes = _note("_hold_delta_notes", d) or []
+check(notes == [], "T6: hold with cap_at in the future (not yet due) -> no note")
+
+# (T7) foreign gap scan: fresh interrupted file in ANOTHER project dir surfaces as one
+#      hook line; >48 h old does not
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+proot = tempfile.mkdtemp()
+_save_proot = os.environ.get("RESUME_INTERRUPTED_PROJECTS_ROOT")
+os.environ["RESUME_INTERRUPTED_PROJECTS_ROOT"] = proot
+pa = os.path.join(proot, "-Users-x-main"); os.makedirs(pa)
+pb = os.path.join(proot, "-Users-x-other"); os.makedirs(pb)
+d = proj_with([("local-clean-10401.jsonl", CLEAN, int(time.time()))])
+# move the clean file into pa (the "current" project)
+os.replace(os.path.join(d, "local-clean-10401.jsonl"), os.path.join(pa, "local-clean-10401.jsonl"))
+d = pa
+fresh_foreign = os.path.join(pb, "foreign-gap-10402.jsonl")
+with open(fresh_foreign, "w") as fh:
+    for r in KILL_TS:
+        fh.write(json.dumps(r) + "\n")
+os.utime(fresh_foreign, (int(time.time()), int(time.time())))
+old_foreign = os.path.join(pb, "foreign-old-10403.jsonl")
+with open(old_foreign, "w") as fh:
+    for r in KILL_TS:
+        fh.write(json.dumps(r) + "\n")
+os.utime(old_foreign, (int(time.time() - 50 * 3600), int(time.time() - 50 * 3600)))
+gap = _note("_foreign_gap_scan", d)
+check(gap is not None and gap[0].endswith("foreign-gap-10402.jsonl"),
+      "T7: foreign gap scan finds the fresh foreign interrupted session (newest, in-window)")
+t0 = time.time()
+gap2 = _note("_foreign_gap_scan", d)
+check(time.time() - t0 < 5, "T7: scan is fast on the fixture (< 5 s proxy; the 120 s ceiling is a measurement-of-record)")
+os.utime(fresh_foreign, (int(time.time() - 50 * 3600), int(time.time() - 50 * 3600)))
+gap3 = _note("_foreign_gap_scan", d)
+check(gap3 is None,
+      "T7: with BOTH foreign files outside the 48 h window -> no gap (scan finds nothing)")
+if _save_proot is None:
+    os.environ.pop("RESUME_INTERRUPTED_PROJECTS_ROOT", None)
+else:
+    os.environ["RESUME_INTERRUPTED_PROJECTS_ROOT"] = _save_proot
 
 print("\n%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)
