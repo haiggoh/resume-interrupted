@@ -1,5 +1,51 @@
 # Changelog
 
+## [0.10.4] — 2026-12-14 — handover gaps: failed takeovers, unlaunched walls and driver-aware notices
+
+### Changed — a takeover suppresses only while it is EFFECTIVE; the notice names the driver's real state
+
+- Takeover takeover evidence now classifies into five outcomes — `none`, `stale`,
+  `unlaunched`, `effective`, `failed` (precedence in that order) — via a new
+  `takeover_outcome()` built on the 0.10.2 journal/package helpers. Only an **effective**
+  takeover (a live successor, one with real work, or one still inside its grace window)
+  suppresses a killed session; a **failed** handover (a launch that never did anything) or
+  an **unlaunched** wall (a capture whose chain tip has no successor, including aborted
+  `window: "none"` launches) no longer hides the source — the source is offered again,
+  labelled, with the ready `claude --resume <full session id>` command. The misleading
+  "Taken over by <sid> — ended. Checking that session is likely the better move." notice
+  for a successor that never started is gone.
+- The SessionStart notice's lineage state is now three-way worded from that outcome:
+  **ALIVE and driving** (never offers the killed session), **ended after N replies**
+  (offers the driver, full sid), or **never started** (offers the source, full sid). A
+  source killed by a stall or mid-tool — not only a limit kill — now reaches the lineage
+  notice, with the transcript's own cause wording.
+- `interrupted tail <id>` prints `resume      claude --resume <full id>`; new
+  `interrupted list --include-picked-up` shows the suppressed picked-up sessions (marked /
+  resumed / continued / effective takeover) with their pickup, their takeover outcome and
+  their full-sid resume command, bounded to the last 14 days; `--json` rows carry
+  `takeover_outcome`.
+- Side notes, information only: a takeover hold past its cap with no release, a successor
+  that never acked the last handoff delta, and a takeover driver that is alive but idle
+  past a 30-minute grace (free-lane turns legitimately run ~20 min, so a shorter grace
+  would false-fire).
+- One bounded cross-project line on the hook path: when the project pass finds nothing, a
+  48-hour mtime-bounded scan (400-file cap; `/subagents/` and the maybe-running hedge
+  excluded) names at most the newest unowned session with its resume command — the hook
+  keeps its startup latency budget that a full `--all-projects` walk blew.
+
+### Fixed
+
+- When a source is re-walled after a takeover, the NEWEST wall is the active capture: an
+  older pair's launch is obsolete for it, and the chain tip's still-driving successor
+  restores the outcome. `_lineage_of_successor` pairs walls and launches by tk, so an
+  interleaved wall from another session cannot misattribute the source.
+- 87 new tests (hook-path fixtures included: hook JSON in -> `_run_auto` output asserted,
+  not only direct emit calls); guard mutations for every new branch (grace floor, aborted
+  tip, mtime bound, cap_at, recency, effective misclassification) verified RED. Three
+  out-of-family validator dispatches (M1: Gemini 3.8 Flash, M2: Gemini 3.8 Flash, M3:
+  StepFun Step 5 Preview) each ran against real journals/packages and all confirmed
+  findings are fixed. Gate 438/438 + shortcuts + doors + portable --check.
+
 ## [0.10.3] — 2026-12-14 — door-kit shim no longer loops on itself
 
 ### Fixed
