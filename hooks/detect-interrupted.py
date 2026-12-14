@@ -1111,6 +1111,164 @@ def _resolve_takeover(path, journal_root, sid):
     return succ
 
 
+def _grace_s(env_name, default):
+    """Positive-int env tunable; a set-but-invalid value aborts LOUDLY naming the var
+    (never a silent fallthrough to the default)."""
+    raw = os.environ.get(env_name)
+    if raw is None or raw == "":
+        return default
+    try:
+        v = int(raw)
+    except ValueError:
+        v = -1
+    if v <= 0:
+        raise ValueError("%s must be a positive integer, got %r" % (env_name, raw))
+    return v
+
+
+def _transcript_for_sid(sid, proj_dir):
+    """The successor's transcript: this project dir first, then any project dir under the
+    projects root (takeover successors may be launched from another cwd). Newest wins."""
+    if not sid:
+        return None
+    p = os.path.join(proj_dir, sid + ".jsonl")
+    if os.path.isfile(p):
+        return p
+    try:
+        cands = glob.glob(os.path.join(_projects_root(), "*", glob.escape(sid) + ".jsonl"))
+    except Exception:
+        return None
+    if not cands:
+        return None
+    return max(cands, key=_safe_mtime)
+
+
+def _wall_events(journal_root, sid):
+    """Every wall event naming sid, across all lineage journals."""
+    out = []
+    try:
+        for fname in os.listdir(journal_root):
+            if not fname.endswith(".jsonl"):
+                continue
+            for ev in _read_lineage_journal(journal_root, fname[:-6]):
+                if ev.get("kind") == "wall" and ev.get("sid") == sid:
+                    out.append(ev)
+    except Exception:
+        pass
+    return out
+
+
+def _launch_route_for(journal_root, succ, tk):
+    """The route of the launch event that named succ (paired by tk when known).
+    Display-only: detection never gates on route values."""
+    if not journal_root or not succ:
+        return None
+    try:
+        for fname in os.listdir(journal_root):
+            if not fname.endswith(".jsonl"):
+                continue
+            for ev in _read_lineage_journal(journal_root, fname[:-6]):
+                if (ev.get("kind") == "launch" and ev.get("successor") == succ
+                        and (not tk or ev.get("tk") == tk)):
+                    return ev.get("route")
+    except Exception:
+        pass
+    return None
+
+
+_OUTCOME_CACHE = {}
+
+
+def takeover_outcome(path, proj_dir, registry_dir=None):
+    """Classify this session's takeover evidence -> (outcome, succ|None, tip_tk|None).
+
+    outcome in {"none", "stale", "unlaunched", "effective", "failed"}; precedence (first
+    match wins): none -> stale -> unlaunched -> effective -> failed.
+    - none: no wall evidence, or a fresh wall whose capture is still in progress.
+    - stale: the source shows real activity after the takeover capture floor (0.10.2 rule).
+    - unlaunched: wall exists, the chain tip has no real launch (window "none" / no
+      successor_session_id), and the wall is older than RESUME_INTERRUPTED_WALL_GRACE_S.
+    - effective: a successor exists AND (it is live in the registry, OR its transcript has
+      real work, OR it is still inside RESUME_INTERRUPTED_SUCCESSOR_GRACE_S — provisional).
+    - failed: a successor was launched but is not live, did no work, and its transcript is
+      older than the successor grace (the 4e8e3313 shape).
+    """
+    ck = (path, _safe_mtime(path), proj_dir)
+    if ck in _OUTCOME_CACHE:
+        return _OUTCOME_CACHE[ck]
+    r = _takeover_outcome_uncached(path, proj_dir, registry_dir)
+    _OUTCOME_CACHE[ck] = r
+    return r
+
+
+def _takeover_outcome_uncached(path, proj_dir, registry_dir):
+    sid = _sid_of(path)
+    journal_root, _ = _lineage_journal_root()
+    if not journal_root:
+        return ("none", None, None)
+    walls = _wall_events(journal_root, sid)
+    succ, _journal_sid, wall_ev = _find_takeover_successor(journal_root, sid)
+    if wall_ev is None and walls:
+        # no launch paired: age the NEWEST wall event itself
+        epoch_min = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
+        wall_ev = max(walls, key=lambda e: (_parse_iso_utc(e.get("ts")) or epoch_min))
+    wall_ts = _parse_iso_utc((wall_ev or {}).get("ts")) if wall_ev else None
+    floor = wall_ts
+    root = _takeover_root_of(journal_root)
+    tip = None
+    if root:
+        tk0 = (wall_ev or {}).get("tk")
+        tip = _superseded_chain_tip(root, tk0) if tk0 else None
+        if tip is None:
+            tip = _latest_package_for(root, sid)
+        if tip:
+            ps = _package_successor(root, tip)
+            if ps:
+                succ = ps   # a launched package's successor binds even without a journal launch
+            m = _pkg_json(root, tip, "manifest.json")
+            pf = _parse_iso_utc(m.get("created_at") or "") if isinstance(m, dict) else None
+            if pf is None:
+                try:
+                    pf = datetime.datetime.fromtimestamp(
+                        os.path.getmtime(os.path.join(root, tip)), datetime.timezone.utc)
+                except OSError:
+                    pf = None
+            if pf is not None and (floor is None or pf > floor):
+                floor = pf
+    if not walls and not succ:
+        return ("none", None, tip)
+    if _source_active_after(path, floor):
+        return ("stale", succ, tip)
+    wall_grace = _grace_s("RESUME_INTERRUPTED_WALL_GRACE_S", 600)
+    wall_age = ((datetime.datetime.now(datetime.timezone.utc) - wall_ts).total_seconds()
+                if wall_ts is not None else None)
+    tip_aborted = False
+    if root and tip:
+        lj = _pkg_json(root, tip, "launch.json")
+        # only an EXPLICIT aborted/refused window ("none") or a missing successor id
+        # counts — a launch.json without the window key is a real launch
+        if isinstance(lj, dict) and (lj.get("window") == "none"
+                                     or not lj.get("successor_session_id")):
+            tip_aborted = True
+    if (succ is None or tip_aborted) and wall_age is not None and wall_age > wall_grace:
+        return ("unlaunched", None, tip)
+    if not succ:
+        return ("none", None, tip)
+    succ_grace = _grace_s("RESUME_INTERRUPTED_SUCCESSOR_GRACE_S", 600)
+    succ_path = _transcript_for_sid(succ, proj_dir)
+    live = session_live(succ, registry_dir)
+    if succ_path is None:
+        # No transcript findable anywhere: a real failed launch still leaves a stub file
+        # (the 4e8e3313 shape), so a MISSING file cannot prove failure — headless or
+        # other-store successors live outside projects/. Stay suppressed (effective).
+        return ("effective", succ, tip)
+    work = classify(succ_path)["has_work"]
+    fresh = (time.time() - _safe_mtime(succ_path)) < succ_grace
+    if live or work or fresh:
+        return ("effective", succ, tip)
+    return ("failed", succ, tip)
+
+
 def _registry_live_started_at(session_id, registry_dir=None):
     """startedAt (epoch ms) of the LIVE registry entry for session_id, else None.
 
@@ -1250,15 +1408,27 @@ def _continuing_label(picker_path, proj):
 
 
 def _taken_over_session(proj, current_sid=None):
-    """The first (newest) interrupted, terminal-kill session that a takeover successor
-    already picked up: (path, info, successor_sid), or None."""
+    """The newest interrupted session with an EFFECTIVE takeover:
+    (path, info, succ, route, tip, n_later) or None.
+
+    v0.10.4: the _terminal_kill gate is gone — any interrupted reason (stalled/mid-tool
+    included) with effective takeover evidence reaches the notice, so a stalled source is
+    no longer silently invisible."""
+    journal_root, _ = _lineage_journal_root()
     for f in _prior_files(proj, current_sid or ""):
         info = classify(f)
-        if not info["interrupted"] or _headless(info) or not _terminal_kill(info):
+        if not info["interrupted"] or _headless(info):
             continue
-        pu = picked_up_by(f, proj)
-        if pu and pu[1] == "takeover":
-            return (f, info, pu[0])
+        out = _outcome_safe(f, proj)
+        if out[0] != "effective" or not out[1]:
+            continue
+        succ, tip = out[1], out[2]
+        wall_ev = None
+        if journal_root:
+            _s, _js, wall_ev = _find_takeover_successor(journal_root, _sid_of(f))
+        route = _launch_route_for(journal_root, succ, (wall_ev or {}).get("tk"))
+        n_later = max(0, len(_wall_events(journal_root, _sid_of(f))) - 1) if journal_root else 0
+        return (f, info, succ, route, tip, n_later)
     return None
 
 
@@ -1349,12 +1519,11 @@ def _picked_up_by_uncached(path, proj_dir, registry_dir=None):
     if cont_sid:
         return (cont_sid, "continued")
 
-    # 4. takeover journal + takeover packages (0.10.2: stale takeovers no longer suppress)
-    journal_root, _ = _lineage_journal_root()
-    if journal_root:
-        succ_sid = _resolve_takeover(path, journal_root, sid)
-        if succ_sid:
-            return (succ_sid, "takeover")
+    # 4. takeover journal + takeover packages (0.10.2/0.10.4: only an EFFECTIVE takeover
+    #    suppresses — failed / unlaunched / stale sources stay resume candidates)
+    out = _outcome_safe(path, proj_dir, registry_dir)
+    if out[0] == "effective" and out[1]:
+        return (out[1], "takeover")
 
     return None
 
@@ -1733,7 +1902,21 @@ def _idle_note_lines(idle_notes):
     return out
 
 
-def _emit_auto(path, info, others, idle_notes=None, lineage=None, continuing=None):
+def _outcome_safe(path, proj_dir, registry_dir=None):
+    """takeover_outcome with the hook-path env contract: an invalid grace env writes one
+    stderr line (loud) and reads as no-takeover, never a silent default value."""
+    try:
+        return takeover_outcome(path, proj_dir, registry_dir)
+    except ValueError as e:
+        try:
+            sys.stderr.write("resume-interrupted: %s\n" % e)
+        except Exception:
+            pass
+        return ("none", None, None)
+
+
+def _emit_auto(path, info, others, idle_notes=None, lineage=None, continuing=None,
+               takeover=None):
     ts = _session_time_str(path)
     d = _quote(info["dangling"])
     queued = queued_prompts(_records(path))
@@ -1778,6 +1961,18 @@ def _emit_auto(path, info, others, idle_notes=None, lineage=None, continuing=Non
         # v0.9.0 final-review fix: the notice labels the offered picker-upper the same
         # way the list rows do — it continues the work of the session it picked up.
         lines.append("· %s" % continuing)
+    if takeover and takeover[0] in ("failed", "unlaunched", "stale"):
+        # v0.10.4: this source is a candidate AGAIN because its takeover was not effective.
+        outcome, succ_sid, _tip = takeover
+        if outcome == "failed":
+            lines.append("· The takeover launch (%s) never did anything (no work records) — "
+                         "the unfinished work is still in THIS session." % ((succ_sid or "")[:8]))
+        elif outcome == "unlaunched":
+            lines.append("· A budget wall was captured but no successor was ever launched — "
+                         "this work is unowned.")
+        else:
+            lines.append("· Its takeover was stale — the source kept working after the capture.")
+        lines.append("  Resume with: claude --resume %s" % _sid_of(path))
     if fresh and fresh["stale"]:
         lines.append("↻ A limit reset has passed since then — that limit is no longer current.")
     if queued:
@@ -1840,6 +2035,17 @@ def _emit_auto(path, info, others, idle_notes=None, lineage=None, continuing=Non
         ctx += " Also: " + " ".join(_idle_note_lines(idle_notes))
     if continuing:
         ctx += " (%s — the work of the earlier session continues in this one.)" % continuing
+    if takeover and takeover[0] in ("failed", "unlaunched", "stale"):
+        outcome, succ_sid, _tip = takeover
+        full_sid = _sid_of(path)
+        if outcome == "failed":
+            ctx += (" Its takeover launch (%s) never did anything, so the unfinished work is "
+                    "still here — resume with: claude --resume %s" % ((succ_sid or "")[:8], full_sid))
+        elif outcome == "unlaunched":
+            ctx += (" A budget wall was captured but no successor was ever launched; this work "
+                    "is unowned — resume with: claude --resume %s" % full_sid)
+        else:
+            ctx += " Its takeover was stale (activity after the capture floor)."
     if lineage:
         ctx += (" This session belongs to a takeover lineage (root %s, source %s): do not "
                 "assume it is the sole successor — its source may have been resumed or have "
@@ -1886,24 +2092,43 @@ def _emit_orphaned_queued_notes(groups, idle_notes=None):
                       "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}}))
 
 
-def _emit_lineage_taken_over(f, succ_sid, idle_notes=None, reason="limit-kill"):
-    """v0.9.0: the notice for a terminal-killed session a takeover successor already
-    picked up (spec §5.2). Names the driver (alive|ended), offers checking it instead of
-    resuming; before a reset it NEVER suggests resuming; after the reset it names
-    `fa-takeover takeback` as one option — suggestion wording throughout. The cause is
-    the transcript's own reason, never an assumed limit (final-review fix)."""
+def _emit_lineage_taken_over(f, succ_sid, idle_notes=None, reason="limit-kill",
+                             succ_work=0, route=None, n_later=0):
+    """v0.10.4: the notice for an EFFECTIVELY taken-over session — two states only,
+    alive-and-driving / ended-after-work (failed and unlaunched render in _emit_auto via
+    its takeover kwarg, because those sources are candidates again). A route=="resume"
+    relaunch is worded as a driver, never a "successor". The cause is always the
+    transcript's own reason, never an assumed limit. Before a reset the notice NEVER
+    suggests resuming; after the reset it names `fa-takeover takeback` as one option."""
     ts = _session_time_str(f)
-    state = "alive" if session_live(succ_sid) else "ended"
+    alive = session_live(succ_sid)
     cause = {"limit-kill": "was cut off by a usage/API limit mid-task",
              "api-error": "was cut off by an API error",
-             "connection-drop": "lost its connection to the API mid-task"}.get(
-        reason, "was cut off by an API error mid-task")
+             "connection-drop": "lost its connection to the API mid-task",
+             "mid-tool": "died between a tool call and its result mid-task",
+             "stalled": "had an unanswered prompt"}.get(reason,
+                                                       "was cut off by an API error mid-task")
     rule = "━" * 46
-    lines = [rule,
-             "⚡️ INTERRUPTED SESSION — taken over by a successor",
+    if route == "resume":
+        head = "⚡️ INTERRUPTED SESSION — driver relaunched"
+        state_line = "Driver %s is %s the work." % (
+            succ_sid[:8], "ALIVE and driving" if alive else "ended")
+    else:
+        head = "⚡️ INTERRUPTED SESSION — taken over by a successor"
+        if alive:
+            state_line = ("Taken over by %s — ALIVE and driving the work. Do not resume the "
+                          "killed session; look at the successor." % succ_sid[:8])
+        elif succ_work:
+            state_line = ("Taken over by %s — ended after %d replies. Resume that one: "
+                          "claude --resume %s" % (succ_sid[:8], succ_work, succ_sid))
+        else:
+            state_line = "Taken over by %s — ended." % succ_sid[:8]
+    lines = [rule, head,
              "Last session (%s) %s." % (ts, cause),
-             "Taken over by %s — %s. Checking that session is likely the better move."
-             % (succ_sid[:8], state)]
+             state_line]
+    if n_later:
+        lines.append("· %d later takeover%s also exist; current driver %s."
+                     % (n_later, "s" if n_later != 1 else "", succ_sid[:8]))
     fresh = limit_constraint_stale(f)
     if fresh and fresh["stale"]:
         lines.append("↻ A limit reset has passed since the kill — taking back control is one "
@@ -1912,9 +2137,14 @@ def _emit_lineage_taken_over(f, succ_sid, idle_notes=None, reason="limit-kill"):
         lines.append(note)
     lines.append(rule)
     ctx = ("⚡️ resume-interrupted: your most recent substantive session (%s) %s and a "
-           "takeover successor (%s, %s) took over its work. Do not resume the killed "
-           "session while the successor drives — look at the successor instead."
-           % (ts, cause, succ_sid[:8], state))
+           "takeover driver (%s, %s) took over its work. Do not resume the killed "
+           "session while the driver drives — look at the driver instead."
+           % (ts, cause, succ_sid[:8], "alive" if alive else "ended"))
+    if n_later:
+        ctx += " %d later takeover(s) also exist; current driver %s." % (n_later, succ_sid[:8])
+    if not alive and succ_work:
+        ctx += (" The driver ended after %d replies — resume it with: claude --resume %s"
+                % (succ_work, succ_sid))
     if fresh and fresh["stale"]:
         ctx += (" A limit reset has passed since the kill (kill time %s UTC), so taking back "
                 "control with `fa-takeover takeback %s` is one option if the user wants it "
@@ -2211,7 +2441,8 @@ def _collect_rows(proj, all_projects=False, mtime_floor=None, include_headless=F
                     # project AND is itself interrupted, THAT one is offered, labelled with
                     # what it continues (the newest context wins).
                     by_sid, how = pu
-                    pk: dict[str, object] = dict(info, picked_up_by={"by": by_sid, "how": how})
+                    pk: dict[str, object] = dict(info, picked_up_by={"by": by_sid, "how": how},
+                                                 takeover_outcome=_outcome_safe(f, pdir)[0])
                     if all_projects:
                         pk["project"] = os.path.basename(pdir)
                         pk["title"] = _session_title(f)
@@ -2225,7 +2456,8 @@ def _collect_rows(proj, all_projects=False, mtime_floor=None, include_headless=F
                             old = _session_title(f) or _norm(info["dangling"])[:60]
                             continuing_labels.setdefault(hits[0], "continuing \"%s\"" % old)
                     continue
-                extra: dict[str, object] = {"may_be_running": _maybe_running(f, reg_ok)}
+                extra: dict[str, object] = {"may_be_running": _maybe_running(f, reg_ok),
+                                            "takeover_outcome": _outcome_safe(f, pdir)[0]}
                 if all_projects:
                     extra["project"] = os.path.basename(pdir)
                     extra["title"] = _session_title(f)
@@ -2719,8 +2951,13 @@ def _run_auto():
             # (spec §5.2), then stranded queued notes, then the resumed-but-idle heads-up.
             lin = _taken_over_session(proj, sid)
             if lin:
+                succ_work = 0
+                sp = _transcript_for_sid(lin[2], proj)
+                if sp:
+                    succ_work = classify(sp)["work_count"]
                 _emit_lineage_taken_over(lin[0], lin[2], idle_notes=idle,
-                                         reason=lin[1]["reason"])
+                                         reason=lin[1]["reason"], succ_work=succ_work,
+                                         route=lin[3], n_later=lin[5])
                 printed = True
                 return
             groups = _orphaned_queued_notes(proj, sid)
@@ -2737,7 +2974,8 @@ def _run_auto():
                      and not picked_up_by(f, proj))
         _emit_auto(path, info, others, idle_notes=idle,
                    lineage=_lineage_of_successor(_sid_of(path)),
-                   continuing=_continuing_label(path, proj))
+                   continuing=_continuing_label(path, proj),
+                   takeover=_outcome_safe(path, proj))
         printed = True
     finally:
         _signal_done(sid, printed)

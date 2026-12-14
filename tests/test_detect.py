@@ -2325,5 +2325,248 @@ d = proj_with([("legB-6511.jsonl", KILL_TS, int(_T10_KILL_TS))])
 check(detect.picked_up_by(os.path.join(d, "legB-6511.jsonl"), d, REG) == ("succ-legB-6512", "takeover"),
       "stale: one legacy wall pairs with one launch (then is consumed)")
 
+# ==============================================================================
+# Task 1 (v0.10.4, plan docs/superpowers/plans/2026-12-13-handover-gap-specialization.md)
+# takeover_outcome: none / stale / unlaunched / effective / failed (+ G15 grace)
+# ==============================================================================
+print("\n== Task 1 (v0.10.4): takeover_outcome classification ==")
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+os.environ["RESUME_INTERRUPTED_SUCCESSOR_GRACE_S"] = "600"
+os.environ.pop("RESUME_INTERRUPTED_WALL_GRACE_S", None)
+STUB = [{"type": "system", "message": {"role": "system",
+          "content": 'FREE_AGENTS_SESSION_IDENTITY_V1|{"session_kind":"free_api","session_id":"x"}'},
+          "timestamp": _isots(_T10_KILL_TS)}]
+OLD_MT = int(_T10_KILL_TS)            # ~1 h old: outside the 600 s successor grace
+FRESH_MT = int(time.time() - 120)     # inside the grace
+
+
+def _out(path, proj):
+    """takeover_outcome when present; a MISSING tuple when absent so the RED run
+    prints FAIL lines instead of crashing the whole battery."""
+    fn = getattr(detect, "takeover_outcome", None)
+    return fn(path, proj, REG) if fn is not None else ("MISSING", None, None)
+
+# (1) failed handover — the real 4e8e3313 shape: launch journaled, successor is a
+#     1-record identity stub, mtime old, registry knows it is not alive
+root = _tk_root_with_journal("rootF-8001", [
+    {"kind": "wall", "sid": "src-fail-8002", "ts": _isots(_T10_KILL_TS - 30), "tk": "tk-fail", "line": 50},
+    {"kind": "launch", "tk": "tk-fail", "successor": "succ-stub-8003",
+     "ts": _isots(_T10_KILL_TS - 29), "route": "nvidia-mistral-large4"},
+])
+_tk_pkg(root, "tk-fail", "src-fail-8002", _isots(_T10_KILL_TS - 30), succ="succ-stub-8003")
+d = proj_with([("src-fail-8002.jsonl", KILL_TS, OLD_MT),
+              ("succ-stub-8003.jsonl", STUB, OLD_MT)])
+out = _out(os.path.join(d, "src-fail-8002.jsonl"), d)
+check(out[0] == "failed" and out[1] == "succ-stub-8003" and out[2] == "tk-fail",
+      "T1: launched successor with no work and old mtime -> failed (succ, tip returned)")
+check(detect.picked_up_by(os.path.join(d, "src-fail-8002.jsonl"), d, REG) is None,
+      "T1: a FAILED handover does not suppress the source (picked_up_by None)")
+
+# (2) effective handover — successor transcript has real assistant work
+root = _tk_root_with_journal("rootE-8101", [
+    {"kind": "wall", "sid": "src-eff-8102", "ts": _isots(_T10_KILL_TS - 30), "tk": "tk-eff", "line": 50},
+    {"kind": "launch", "tk": "tk-eff", "successor": "succ-work-8103",
+     "ts": _isots(_T10_KILL_TS - 29), "route": "terminal"},
+])
+_tk_pkg(root, "tk-eff", "src-eff-8102", _isots(_T10_KILL_TS - 30), succ="succ-work-8103")
+WORK_SUCC = [dict(U("continue"), timestamp=_isots(_T10_KILL_TS - 20), uuid="w-1"),
+             dict(A("working on it"), timestamp=_isots(_T10_KILL_TS - 10), uuid="w-2"),
+             dict(LP("continue"), timestamp=_isots(_T10_KILL_TS))]
+d = proj_with([("src-eff-8102.jsonl", KILL_TS, OLD_MT),
+              ("succ-work-8103.jsonl", WORK_SUCC, OLD_MT)])
+out = _out(os.path.join(d, "src-eff-8102.jsonl"), d)
+check(out[0] == "effective" and out[1] == "succ-work-8103",
+      "T1: successor with real work -> effective")
+check(detect.picked_up_by(os.path.join(d, "src-eff-8102.jsonl"), d, REG) == ("succ-work-8103", "takeover"),
+      "T1: an EFFECTIVE takeover still suppresses the source (regression guard RF1)")
+
+# (3) fresh stub is PROVISIONAL — inside the grace it is not yet "failed"
+root = _tk_root_with_journal("rootG-8201", [
+    {"kind": "wall", "sid": "src-grace-8202", "ts": _isots(time.time() - 60), "tk": "tk-g", "line": 50},
+    {"kind": "launch", "tk": "tk-g", "successor": "succ-fresh-8203",
+     "ts": _isots(time.time() - 59), "route": "terminal"},
+])
+_tk_pkg(root, "tk-g", "src-grace-8202", _isots(time.time() - 60), succ="succ-fresh-8203")
+NOWKILL = [dict(U("go"), timestamp=_isots(time.time() - 300), uuid="g-1"),
+           dict(A("working"), timestamp=_isots(time.time() - 240), uuid="g-2"),
+           dict(AS_(KILL429, 429), timestamp=_isots(time.time() - 60), uuid="g-3"),
+           dict(LP("go"), timestamp=_isots(time.time() - 60))]
+d = proj_with([("src-grace-8202.jsonl", NOWKILL, FRESH_MT),
+              ("succ-fresh-8203.jsonl", STUB, FRESH_MT)])
+out = _out(os.path.join(d, "src-grace-8202.jsonl"), d)
+check(out[0] == "effective",
+      "T1: successor stub inside RESUME_INTERRUPTED_SUCCESSOR_GRACE_S is provisionally effective, not failed")
+
+# (4) aborted launch (chain-tip launch.json window "none") -> unlaunched, never failed/effective
+root = _tk_root_with_journal("rootA-8301", [
+    {"kind": "wall", "sid": "src-abort-8302", "ts": _isots(_T10_KILL_TS - 30), "tk": "tk-a", "line": 50},
+])
+tkdir = _tk_pkg(root, "tk-a", "src-abort-8302", _isots(_T10_KILL_TS - 30))
+with open(os.path.join(tkdir, "launch.json"), "w") as fh:
+    fh.write(json.dumps({"window": "none", "launched_at": _isots(_T10_KILL_TS - 29)}))
+d = proj_with([("src-abort-8302.jsonl", KILL_TS, OLD_MT)])
+out = _out(os.path.join(d, "src-abort-8302.jsonl"), d)
+check(out[0] == "unlaunched" and out[1] is None,
+      "T1: chain-tip launch.json window none -> unlaunched (succ None), source unsuppressed")
+check(detect.picked_up_by(os.path.join(d, "src-abort-8302.jsonl"), d, REG) is None,
+      "T1: unlaunched does not suppress the source")
+
+# (5) set-but-invalid grace env aborts LOUDLY (never a silent default)
+root = _tk_root_with_journal("rootV-8401", [
+    {"kind": "wall", "sid": "src-v-8402", "ts": _isots(_T10_KILL_TS - 30), "tk": "tk-v", "line": 50},
+    {"kind": "launch", "tk": "tk-v", "successor": "succ-v-8403", "ts": _isots(_T10_KILL_TS - 29)},
+])
+d = proj_with([("src-v-8402.jsonl", KILL_TS, OLD_MT)])
+os.environ["RESUME_INTERRUPTED_SUCCESSOR_GRACE_S"] = "abc"
+_fn = getattr(detect, "takeover_outcome", None)
+try:
+    if _fn is None:
+        check(False, "T1: invalid RESUME_INTERRUPTED_SUCCESSOR_GRACE_S raises (loud, not silent)")
+    else:
+        _fn(os.path.join(d, "src-v-8402.jsonl"), d, REG)
+        check(False, "T1: invalid RESUME_INTERRUPTED_SUCCESSOR_GRACE_S raises (loud, not silent)")
+except ValueError as e:
+    check("RESUME_INTERRUPTED_SUCCESSOR_GRACE_S" in str(e),
+          "T1: invalid RESUME_INTERRUPTED_SUCCESSOR_GRACE_S raises naming the var")
+finally:
+    os.environ["RESUME_INTERRUPTED_SUCCESSOR_GRACE_S"] = "600"
+
+# (6) no wall evidence at all -> none
+root = _tk_root_with_journal("rootN-8501", [])
+d = proj_with([("src-none-8502.jsonl", KILL_TS, OLD_MT)])
+check(_out(os.path.join(d, "src-none-8502.jsonl"), d)[0] == "none",
+      "T1: no journal evidence -> none")
+
+print("\n== Task 1 (v0.10.4): three-state notice on the HOOK path ==")
+def HOOKIN(d):
+    return json.dumps({"transcript_path": os.path.join(d, "NEW.jsonl"),
+                       "session_id": "NEW", "source": "startup"})
+
+# (7) failed handover -> never-started wording + FULL-sid resume line via _emit_auto
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+root = _tk_root_with_journal("rootH-8601", [
+    {"kind": "wall", "sid": "src-hfail-8602", "ts": _isots(_T10_KILL_TS - 30), "tk": "tk-hf", "line": 50},
+    {"kind": "launch", "tk": "tk-hf", "successor": "succ-hstub-8603",
+     "ts": _isots(_T10_KILL_TS - 29), "route": "nvidia-mistral-large4"},
+])
+_tk_pkg(root, "tk-hf", "src-hfail-8602", _isots(_T10_KILL_TS - 30), succ="succ-hstub-8603")
+d = proj_with([("src-hfail-8602.jsonl", KILL_TS, OLD_MT),
+              ("succ-hstub-8603.jsonl", STUB, OLD_MT)])
+out = run([], stdin=HOOKIN(d))
+o = json.loads(out) if out.strip() else {}
+banner = o.get("systemMessage", "")
+ctx = o.get("hookSpecificOutput", {}).get("additionalContext", "")
+check("never did anything" in banner or "never started" in banner,
+      "T1 hook: failed handover renders the never-started wording")
+check("claude --resume src-hfail-8602" in banner,
+      "T1 hook: the resume command carries the FULL session id")
+check("likely the better move" not in banner and "likely the better move" not in ctx,
+      "T1 hook: 'likely the better move' is gone from the failed branch")
+
+# (8) alive driver -> ALIVE-and-driving, no resume offer
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+root = _tk_root_with_journal("rootH-8701", [
+    {"kind": "wall", "sid": "src-halive-8702", "ts": _isots(_T10_KILL_TS - 30), "tk": "tk-ha", "line": 50},
+    {"kind": "launch", "tk": "tk-ha", "successor": "succ-alive-8703",
+     "ts": _isots(_T10_KILL_TS - 29), "route": "terminal"},
+])
+_tk_pkg(root, "tk-ha", "src-halive-8702", _isots(_T10_KILL_TS - 30), succ="succ-alive-8703")
+_t10_reg("succ-alive-8703", _T10_NOW_MS)   # live process
+d = proj_with([("src-halive-8702.jsonl", KILL_TS, OLD_MT),
+              ("succ-alive-8703.jsonl", WORK_SUCC, int(time.time()))])
+out = run([], stdin=HOOKIN(d))
+o = json.loads(out) if out.strip() else {}
+banner = o.get("systemMessage", "")
+check("ALIVE and driving" in banner and "succ-alive-8703"[:8] in banner,
+      "T1 hook: live driver -> ALIVE-and-driving notice naming the driver")
+check('Say "continue" to resume' not in banner and "claude --resume" not in banner,
+      "T1 hook: live driver -> the killed session is NOT offered for resume")
+
+# (9) ended after work -> lead with the successor + full-sid resume command
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+root = _tk_root_with_journal("rootH-8801", [
+    {"kind": "wall", "sid": "src-hend-8802", "ts": _isots(_T10_KILL_TS - 30), "tk": "tk-he", "line": 50},
+    {"kind": "launch", "tk": "tk-he", "successor": "succ-hend-8803",
+     "ts": _isots(_T10_KILL_TS - 29), "route": "terminal"},
+])
+_tk_pkg(root, "tk-he", "src-hend-8802", _isots(_T10_KILL_TS - 30), succ="succ-hend-8803")
+d = proj_with([("src-hend-8802.jsonl", KILL_TS, OLD_MT),
+              ("succ-hend-8803.jsonl", with_ep(KILL_TS, "sdk-cli"), int(time.time()))])
+out = run([], stdin=HOOKIN(d))
+o = json.loads(out) if out.strip() else {}
+banner = o.get("systemMessage", "")
+check("ended after" in banner and "succ-hend-8803"[:8] in banner,
+      "T1 hook: ended driver -> ended-after-work state names the successor")
+check("claude --resume succ-hend-8803" in banner,
+      "T1 hook: ended-after-work prints the successor's FULL sid in the resume command")
+
+# (10) gate crack: a STALLED (non-terminal-kill) source with an effective takeover
+#      still reaches the notice, with the transcript's own cause wording
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+STALL_SRC = [dict(U("first"), timestamp=_isots(_T10_KILL_TS - 120), uuid="s-1"),
+             dict(A("done"), timestamp=_isots(_T10_KILL_TS - 60), uuid="s-2"),
+             dict(U("one more thing"), timestamp=_isots(_T10_KILL_TS - 30), uuid="s-3"),
+             dict(LP("one more thing"), timestamp=_isots(_T10_KILL_TS - 30))]
+root = _tk_root_with_journal("rootH-8901", [
+    {"kind": "wall", "sid": "src-stall-8902", "ts": _isots(_T10_KILL_TS - 20), "tk": "tk-hs", "line": 50},
+    {"kind": "launch", "tk": "tk-hs", "successor": "succ-stall-8903",
+     "ts": _isots(_T10_KILL_TS - 19), "route": "terminal"},
+])
+_tk_pkg(root, "tk-hs", "src-stall-8902", _isots(_T10_KILL_TS - 20), succ="succ-stall-8903")
+d = proj_with([("src-stall-8902.jsonl", STALL_SRC, int(time.time())),
+              ("succ-stall-8903.jsonl", WORK_SUCC, OLD_MT)])
+out = run([], stdin=HOOKIN(d))
+o = json.loads(out) if out.strip() else {}
+banner = o.get("systemMessage", "")
+ctx = o.get("hookSpecificOutput", {}).get("additionalContext", "")
+check(bool(banner.strip()) and "unanswered prompt" in (banner + ctx),
+      "T1 hook: stalled source with effective takeover still gets the notice, cause from its own reason")
+check("usage/limit" not in ctx.lower() and "usage/limit" not in banner.lower(),
+      "T1 hook: a stalled source is never called a usage/limit kill")
+
+# (11) G12: multi-takeover journal -> context line names the count + current driver
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+root = _tk_root_with_journal("rootH-9001", [
+    {"kind": "wall", "sid": "src-multi-9002", "ts": _isots(_T10_KILL_TS - 7200), "tk": "tk-m-old", "line": 10},
+    {"kind": "launch", "tk": "tk-m-old", "successor": "succ-m-old-9003", "ts": _isots(_T10_KILL_TS - 7100)},
+    {"kind": "wall", "sid": "src-multi-9002", "ts": _isots(_T10_KILL_TS - 30), "tk": "tk-m-new", "line": 50},
+    {"kind": "launch", "tk": "tk-m-new", "successor": "succ-m-new-9004", "ts": _isots(_T10_KILL_TS - 29)},
+])
+_tk_pkg(root, "tk-m-old", "src-multi-9002", _isots(_T10_KILL_TS - 7200), succ="succ-m-old-9003")
+_tk_pkg(root, "tk-m-new", "src-multi-9002", _isots(_T10_KILL_TS - 30), succ="succ-m-new-9004")
+_t10_reg("succ-m-new-9004", _T10_NOW_MS)
+d = proj_with([("src-multi-9002.jsonl", KILL_TS, OLD_MT),
+              ("succ-m-new-9004.jsonl", WORK_SUCC, int(time.time()))])
+out = run([], stdin=HOOKIN(d))
+o = json.loads(out) if out.strip() else {}
+banner = o.get("systemMessage", "")
+ctx = o.get("hookSpecificOutput", {}).get("additionalContext", "")
+check("later takeover" in (banner + ctx) and "succ-m-new-9004"[:8] in banner,
+      "T1 hook: G12 multi-takeover journal -> count line + current driver named")
+
+# (12) a route:"resume" relaunch is worded as driver, never "successor"
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+root = _tk_root_with_journal("rootH-9101", [
+    {"kind": "wall", "sid": "src-rr-9102", "ts": _isots(_T10_KILL_TS - 30), "tk": "tk-rr", "line": 50},
+    {"kind": "launch", "tk": "tk-rr", "successor": "succ-rr-9103",
+     "ts": _isots(_T10_KILL_TS - 29), "route": "resume"},
+])
+_tk_pkg(root, "tk-rr", "src-rr-9102", _isots(_T10_KILL_TS - 30), succ="succ-rr-9103")
+_t10_reg("succ-rr-9103", _T10_NOW_MS)
+d = proj_with([("src-rr-9102.jsonl", KILL_TS, OLD_MT),
+              ("succ-rr-9103.jsonl", WORK_SUCC, int(time.time()))])
+out = run([], stdin=HOOKIN(d))
+o = json.loads(out) if out.strip() else {}
+banner = o.get("systemMessage", "")
+check("driver" in banner.lower() and "successor" not in banner.lower(),
+      "T1 hook: route resume relaunch is worded as driver, never 'successor'")
+
 print("\n%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)
