@@ -1238,9 +1238,14 @@ def _takeover_outcome_uncached(path, proj_dir, registry_dir):
     succ, _journal_sid, wall_ev = _find_takeover_successor(journal_root, sid)
     epoch_min = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
     newest_wall = max(walls, key=lambda e: (_parse_iso_utc(e.get("ts")) or epoch_min)) if walls else None
-    if wall_ev is None and newest_wall is not None:
-        # no launch paired: age the NEWEST wall event itself
+    if newest_wall is not None and (wall_ev is None
+                                    or (_parse_iso_utc(newest_wall.get("ts")) or epoch_min)
+                                    > (_parse_iso_utc((wall_ev or {}).get("ts")) or epoch_min)):
+        # The NEWEST wall is the active capture: an older pair's launch is obsolete for
+        # it (a source can be re-walled after a takeover — the 4e07a35f shape). The
+        # chain-tip package below restores a successor when one is actually driving.
         wall_ev = newest_wall
+        succ = None
     wall_ts = _parse_iso_utc((wall_ev or {}).get("ts")) if wall_ev else None
     # the unlaunched grace ages the NEWEST wall, not the paired one: a fresh wall whose
     # capture is still in progress must not read as "unlaunched" via an older pair's age
@@ -1415,11 +1420,17 @@ def _lineage_of_successor(sid):
             continue
         events = _read_lineage_journal(root, fname[:-6])
         last_wall = None
+        wall_by_tk = {}
         for ev in events:
             if ev.get("kind") == "wall":
                 last_wall = ev.get("sid")
+                if ev.get("tk"):
+                    wall_by_tk[ev["tk"]] = ev.get("sid")
             elif ev.get("kind") == "launch" and ev.get("successor") == sid:
-                return (fname[:-6], last_wall or "")
+                # pair by tk when present (mirror _find_takeover_successor) so an
+                # interleaved wall from another session cannot misattribute the source
+                source = (wall_by_tk.get(ev["tk"]) if ev.get("tk") else None) or last_wall or ""
+                return (fname[:-6], source)
     return None
 
 

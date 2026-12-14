@@ -2699,10 +2699,9 @@ _t10_reg("succ-old2-9803", _T10_NOW_MS)
 d = proj_with([("src-ul2-9802.jsonl", KILL_TS, OLD_MT),
               ("succ-old2-9803.jsonl", WORK_SUCC, OLD_MT)])
 out = _out(os.path.join(d, "src-ul2-9802.jsonl"), d)
-check(out[0] != "unlaunched" and out[1] == "succ-old2-9803",
-      "T3: newer unlaunched wall but live older successor at the chain tip -> NOT unlaunched "
-      "(the source worked after the old floor, so its outcome is stale — the plan's "
-      "none->stale->unlaunched->effective->failed precedence)")
+check(out[0] == "effective" and out[1] == "succ-old2-9803",
+      "T3: newer wall is the active capture — the older pair's launch is obsolete, but the "
+      "chain tip's still-driving successor restores the outcome as effective, not unlaunched")
 
 # (T4-1) chain: dead successor that itself was interrupted IS the recommended row,
 #        with the lineage label; the source appears in --json with its outcome
