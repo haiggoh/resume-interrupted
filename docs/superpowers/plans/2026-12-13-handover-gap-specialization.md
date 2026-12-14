@@ -570,10 +570,24 @@ after the human has reviewed this hardened plan. Standing user decision 2026-11-
 native execution, executor drives every task plus one final whole-branch review; the
 subagent-driven alternative is never offered.
 
-## Closing receipt
+## Closing receipt — VERIFIED 2026-12-14 (session a018766a, Mistral Large 4)
 
-All tasks done → full gate green → ship via rtc-ship → visibility verified → installed
-copy dogfooded → waypoint `resume-interrupted-specialize` closed with evidence → then run:
+- Full gate green: detect 438/438, shortcuts EXIT:0, doors EXIT:0; portable rebuild +
+  `--check` clean.
+- Shipped 0.10.4 via rtc-ship (run-to-completion 1.17.4): merged, tagged v0.10.4 =
+  55e3698 on origin/main, tag VISIBLE (get-haiggoh plan), gh release published,
+  installed copy 0.10.4 (cache/haiggoh/resume-interrupted/0.10.4, gitCommitSha 55e3698).
+- Dogfood of the INSTALLED copy: `interrupted tail 4e8e3313` prints the full-sid
+  `claude --resume 4e8e3313-…` line; hook mode on the real corpus renders the
+  takeover-outcome wording ("Its takeover was stale … Resume with: claude --resume
+  <full sid>").
+- Waypoint `resume-interrupted-specialize` done with tag + dogfood evidence.
+- M1/M2/M3 out-of-family validator dispatches (gemini-3.8-flash x2,
+  nvidia-step5-preview): every confirmed finding fixed and re-verified.
+- `lasting-plans complete` only archives ~/Claude-plans documents, not repo plans, so
+  the in-file Status line (set in the follow-up commit) carries the completion state.
+
+Original closing instruction (superseded as above):
 
 ```
 lasting-plans complete "~/ClaudeWorkspace/resume-interrupted/docs/superpowers/plans/2026-12-13-handover-gap-specialization.md"
