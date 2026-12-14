@@ -2603,5 +2603,68 @@ check("driver" in banner.lower() and "successor" not in banner.lower()
       and "ended after" in banner and "claude --resume succ-rr2-9203" in banner,
       "T1 hook: ended route-resume driver -> driver wording + work count + full-sid resume command")
 
+# ==============================================================================
+# Task 2 (v0.10.4, plan): G6 /resume-invisible sessions — --include-picked-up +
+# the FULL-sid `claude --resume <sid>` line in tail
+# ==============================================================================
+print("\n== Task 2 (v0.10.4): --include-picked-up + full-sid resume line ==")
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+os.environ["RESUME_INTERRUPTED_SUCCESSOR_GRACE_S"] = "600"
+
+# (1) a MARKED session: hidden by default, shown with --include-picked-up + pickup block
+d = proj_with([("marked-list-9301.jsonl", KILL_TS, int(_T10_KILL_TS))])
+launch(["mark-picked-up", "marked-list-9301", "--by", "picker-9302", "--dir", d])
+out_def, _, rc_def = launch(["list", "--dir", d])
+check("marked-list-9301" not in out_def,
+      "T2: a marked session is hidden from the default text list")
+out_inc, _, rc_inc = launch(["list", "--include-picked-up", "--dir", d])
+check("marked-list-9301" in out_inc and "picker-9302"[:8] in out_inc
+      and "claude --resume marked-list-9301" in out_inc,
+      "T2: --include-picked-up shows it with its pickup block + full-sid resume command")
+check("--include-picked-up" in launch(["help"])[0],
+      "T2: --help documents --include-picked-up")
+
+# (2) an EFFECTIVE takeover row is the second population: suppressed by default
+root = _tk_root_with_journal("rootT2-9401", [
+    {"kind": "wall", "sid": "src-tk-9402", "ts": _isots(_T10_KILL_TS - 30), "tk": "tk-t2", "line": 50},
+    {"kind": "launch", "tk": "tk-t2", "successor": "succ-tk-9403", "ts": _isots(_T10_KILL_TS - 29)},
+])
+_tk_pkg(root, "tk-t2", "src-tk-9402", _isots(_T10_KILL_TS - 30), succ="succ-tk-9403")
+d = proj_with([("src-tk-9402.jsonl", KILL_TS, OLD_MT),
+              ("succ-tk-9403.jsonl", WORK_SUCC, OLD_MT)])
+out_def, _, _ = launch(["list", "--dir", d])
+check("src-tk-9402" not in out_def,
+      "T2: an effectively taken-over session stays hidden from the default list")
+out_inc, _, _ = launch(["list", "--include-picked-up", "--dir", d])
+check("src-tk-9402" in out_inc and "takeover" in out_inc
+      and "claude --resume src-tk-9402" in out_inc,
+      "T2: --include-picked-up shows the effective-takeover row with its pickup block")
+_doc_out = launch(["list", "--include-picked-up", "--dir", d, "--json"])[0]
+doc = json.loads(_doc_out) if _doc_out.strip() else {"items": []}
+rows = [i for i in doc["items"] if i["session_id"] == "src-tk-9402"]
+check(len(rows) == 1 and rows[0]["picked_up_by"]["how"] == "takeover"
+      and rows[0].get("takeover_outcome") == "effective",
+      "T2: --json reports the takeover row with picked_up_by + takeover_outcome")
+
+# (3) recency bound applies to the flag: a marked session older than the 14-day window
+#     stays hidden even with --include-picked-up
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+OLDEST_MT = int(time.time() - 20 * 24 * 3600)
+d_old = proj_with([("marked-old-9501.jsonl", KILL_TS, OLDEST_MT)])
+launch(["mark-picked-up", "marked-old-9501", "--by", "picker-9502", "--dir", d_old])
+out_old, _, _ = launch(["list", "--include-picked-up", "--dir", d_old])
+check("marked-old-9501" not in out_old,
+      "T2: recency bound — a marked session older than the 14-day window stays hidden")
+
+# (4) tail prints the FULL-sid resume command (8-char row ids are not resume-able)
+d = proj_with([("tail-sid-9601.jsonl", KILL_TS, int(_T10_KILL_TS))])
+out_tail, _, rc_tail = launch(["tail", "tail-sid-9601", "--dir", d, "--no-audit"])
+check("claude --resume tail-sid-9601" in out_tail,
+      "T2: tail prints the full-sid claude --resume command")
+out_tail_json = json.loads(launch(["tail", "tail-sid-9601", "--dir", d, "--json"])[0])
+check(out_tail_json.get("session_id") == "tail-sid-9601",
+      "T2: tail --json still carries the full session id")
+
 print("\n%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)

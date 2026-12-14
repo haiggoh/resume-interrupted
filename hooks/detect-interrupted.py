@@ -1664,6 +1664,16 @@ def _cli_list_surface(opts):
             return 0
         rows, rec_path, picked_rows = _collect_rows(proj, include_headless=opts["include_headless"])
 
+    # --include-picked-up (v0.10.4, G6): the suppressed picked-up rows join the text list,
+    # recency-bounded like ORPHANED_NOTE_WINDOW_S so history cannot flood the output.
+    # Both populations show: real pickups AND non-effective takeover evidence (failed /
+    # unlaunched / stale rows are normal candidates already; effective takeovers land in
+    # picked_rows), each labelled with its picked_up_by block and takeover_outcome.
+    picked_shown = []
+    if opts.get("include_picked_up"):
+        cutoff = time.time() - ORPHANED_NOTE_WINDOW_S
+        picked_shown = [(f, i) for f, i in picked_rows if _safe_mtime(f) >= cutoff]
+
     if opts["cmd"] == "recommended":
         rec = [(f, i) for f, i in rows if f == rec_path]
         if opts["json"]:
@@ -1701,13 +1711,14 @@ def _cli_list_surface(opts):
                               for r in idle]}))
         return 0
 
-    if not rows:
+    listed = sorted(list(rows) + picked_shown, key=lambda fi: _safe_mtime(fi[0]), reverse=True)
+    if not listed:
         print("mode: %s" % mode_label)
         print("No interrupted sessions found across all project folders." if all_projects
               else "No interrupted sessions found in this project.")
         return 0
 
-    blocks = [_render_row(f, i, rec_path) for f, i in rows]
+    blocks = [_render_row(f, i, rec_path) for f, i in listed]
     # The budget is a ceiling on the WHOLE output, so the fixed header, trailer and
     # pagination footer are charged to it rather than being allowed to push a page
     # over the edge.
@@ -1717,14 +1728,14 @@ def _cli_list_surface(opts):
                                   + len(LIST_TRAILER) + FOOTER_RESERVE))
     shown, start, has_more = _paginate(blocks, opts["limit"], budget, opts["page"])
     if not shown:
-        print("Page %d is past the end (%d session(s) total)." % (opts["page"], len(rows)))
+        print("Page %d is past the end (%d session(s) total)." % (opts["page"], len(listed)))
         return 0
 
     parts = ["mode: %s" % mode_label,
              LIST_HEADER_CROSS if all_projects else LIST_HEADER]
     parts.extend(shown)
     if start or has_more:
-        parts.append("\n  Showing %d-%d of %d." % (start + 1, start + len(shown), len(rows)))
+        parts.append("\n  Showing %d-%d of %d." % (start + 1, start + len(shown), len(listed)))
         if has_more:
             parts.append("  Next: %s" % _next_page_cmd(opts, opts["page"] + 1))
     parts.append(LIST_TRAILER)
@@ -1747,7 +1758,7 @@ def _parse_cli(argv):
     args = list(argv[1:])
     opts = {"cmd": None, "project": None, "dir": None, "limit": 0, "page": 1,
             "max_chars": CLI_MAX_CHARS_DEFAULT, "json": False, "all": False,
-            "all_projects": False,
+            "all_projects": False, "include_picked_up": False,
             "target": None, "records": TAIL_RECORDS_DEFAULT, "chars": TAIL_CHARS_DEFAULT,
             "no_audit": False, "include_headless": False}
     # The subcommand may sit anywhere, not only first: `interrupted --project P tail ID`
@@ -1780,6 +1791,8 @@ def _parse_cli(argv):
             opts["full"] = True
         elif a == "--include-headless":
             opts["include_headless"] = True
+        elif a == "--include-picked-up":
+            opts["include_picked_up"] = True
         elif a in subcommands and opts["cmd"] is None:
             opts["cmd"] = a
         elif opts["cmd"] in ("tail", "mark-picked-up") and not a.startswith("-") and opts["target"] is None:
@@ -2374,6 +2387,12 @@ Options:
                    list/recommended: also show headless (sdk-cli) transcripts. They are
                    skipped by default (user decision 2026-11-29) — headless runs are
                    probes, not work; the SessionStart notice always uses the default.
+  --include-picked-up
+                   list: also show sessions whose work was already picked up (marked /
+                   resumed / continued / effective takeover), each labelled with its
+                   pickup and its takeover outcome, bounded to the last 14 days. The
+                   default list and the SessionStart notice keep hiding them; --json
+                   always reports them. Fails a loud "unknown argument" on ≤0.10.3.
   --project PATH   read the project whose working directory is PATH, instead of
                    the current directory. The transcript-directory encoding is
                    done for you, so pass a real path such as "$HOME".
@@ -2535,6 +2554,16 @@ def _render_row(f, info, rec_path):
         title = info.get("title") or ""
         lines.append("                   · project %s%s" % (
             info["project"], (" — \"%s\"" % _norm(title)[:70]) if title else ""))
+    if info.get("picked_up_by"):
+        by = info["picked_up_by"]
+        extra = " — takeover outcome: %s" % info["takeover_outcome"] \
+            if info.get("takeover_outcome") and info["takeover_outcome"] != "none" else ""
+        lines.append("                   · picked up by %s (%s)%s" % (
+            str(by.get("by", ""))[:8], by.get("how", ""), extra))
+        # v0.10.4 (G6): the /resume-invisible use case — show the FULL id (row short ids
+        # are not resume-able) with the ready command
+        lines.append("                   · session %s — resume with: claude --resume %s"
+                     % (_sid_of(f), _sid_of(f)))
     return "\n".join(lines)
 
 
@@ -2599,6 +2628,7 @@ def _row_json(f, info, rec_path):
             "queued": [_norm(q) for q in queued_prompts(_records(f))],
             "continuing": info.get("continuing"),
             "picked_up_by": info.get("picked_up_by"),
+            "takeover_outcome": info.get("takeover_outcome"),
             "recommended": f == rec_path}
 
 
@@ -2862,6 +2892,7 @@ def _run_tail(opts):
 
     out = ["transcript  %s" % path,
            "session     %s   (%d records; read-only)" % (sid, len(recs)),
+           "resume      claude --resume %s   (full id — list row ids are not resume-able)" % sid,
            "verdict     %s%s%s" % (
                ("interrupted: " + info["reason"]) if info["interrupted"] else "not interrupted",
                "" if info["has_work"] else " (no substantive work)",
