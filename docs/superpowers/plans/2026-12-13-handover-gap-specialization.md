@@ -1,6 +1,6 @@
 # resume-interrupted: handover-gap specialization — Implementation Plan
 
-**Status:** v4 — reviewed, ready to execute
+**Status:** completed (v4 plan; executed 2026-12-14 by session a018766a — see Closing receipt)
 
 > **For agentic workers:** REQUIRED SUB-SKILL: use superpowers:executing-plans to implement
 > this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
