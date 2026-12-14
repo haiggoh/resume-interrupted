@@ -31,6 +31,10 @@ _T_SAVE_STATE = os.environ.pop("RESUME_INTERRUPTED_STATE_DIR", None)
 _T_SAVE_PROOT = os.environ.pop("RESUME_INTERRUPTED_PROJECTS_ROOT", None)
 os.environ["RESUME_INTERRUPTED_PROJECTS_ROOT"] = tempfile.mkdtemp()
 _PIN_ROOT = os.environ["RESUME_INTERRUPTED_PROJECTS_ROOT"]  # hook subprocesses never scan the live corpus
+# v0.10.4: pin the live-session registry to an empty dir from the start too (the v0.6
+# section re-points it at REG); restored at the end alongside the others.
+_T_SAVE_SESS = os.environ.pop("RESUME_INTERRUPTED_SESSIONS_DIR", None)
+os.environ["RESUME_INTERRUPTED_SESSIONS_DIR"] = tempfile.mkdtemp()
 os.environ["FA_TAKEOVER_DIR"] = tempfile.mkdtemp()
 os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
 
@@ -2006,7 +2010,8 @@ for k, v in (("XDG_STATE_HOME", _T10_XDG), ("RESUME_INTERRUPTED_STATE_DIR", _T10
     else:
         os.environ[k] = v
 for k, v in (("FA_TAKEOVER_DIR", _T_SAVE_FA), ("RESUME_INTERRUPTED_STATE_DIR", _T_SAVE_STATE),
-             ("RESUME_INTERRUPTED_PROJECTS_ROOT", _T_SAVE_PROOT)):
+             ("RESUME_INTERRUPTED_PROJECTS_ROOT", _T_SAVE_PROOT),
+             ("RESUME_INTERRUPTED_SESSIONS_DIR", _T_SAVE_SESS)):
     if v is None:
         os.environ.pop(k, None)
     else:
@@ -2366,7 +2371,16 @@ check(detect.picked_up_by(os.path.join(d, "legB-6511.jsonl"), d, REG) == ("succ-
 # Task 1 (v0.10.4, plan docs/superpowers/plans/2026-12-13-handover-gap-specialization.md)
 # takeover_outcome: none / stale / unlaunched / effective / failed (+ G15 grace)
 # ==============================================================================
+
+def _repin():
+    """The appended v0.10.4 sections run after the file's global env-restore, so re-pin
+    the isolation roots here (hook subprocesses inherit os.environ at run() time)."""
+    os.environ["RESUME_INTERRUPTED_PROJECTS_ROOT"] = _PIN_ROOT
+    os.environ["RESUME_INTERRUPTED_SESSIONS_DIR"] = REG
+
+
 print("\n== Task 1 (v0.10.4): takeover_outcome classification ==")
+_repin()
 clear_reg()
 os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
 os.environ["RESUME_INTERRUPTED_SUCCESSOR_GRACE_S"] = "600"
@@ -2518,7 +2532,7 @@ out = run([], stdin=HOOKIN(d))
 o = json.loads(out) if out.strip() else {}
 banner = o.get("systemMessage", "")
 check("ALIVE and driving" in banner and "succ-alive-8703"[:8] in banner,
-      "T1 hook: live driver -> ALIVE-and-driving notice naming the driver")
+            "T1 hook: live driver -> ALIVE-and-driving notice naming the driver")
 check('Say "continue" to resume' not in banner and "claude --resume" not in banner
       and "Cross-project" not in banner,
       "T1 hook: live driver -> the killed session is NOT offered for resume (and no foreign-gap line leaks)")
@@ -2646,6 +2660,7 @@ check("driver" in banner.lower() and "successor" not in banner.lower()
 # the FULL-sid `claude --resume <sid>` line in tail
 # ==============================================================================
 print("\n== Task 2 (v0.10.4): --include-picked-up + full-sid resume line ==")
+_repin()
 clear_reg()
 os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
 os.environ["RESUME_INTERRUPTED_SUCCESSOR_GRACE_S"] = "600"
@@ -2709,6 +2724,7 @@ check(out_tail_json.get("session_id") == "tail-sid-9601",
 # Task 4 (v0.10.4, plan): G3 lineage-tip candidate + fork-behaviour documentation
 # ==============================================================================
 print("\n== Task 3/4 (v0.10.4): G9 unlaunched golden, chain-tip negatives, G3 candidate ==")
+_repin()
 
 # (T3-1) old wall with NO launch and NO package -> unlaunched -> _emit_auto line + resume
 clear_reg()
@@ -2790,6 +2806,7 @@ check(detect.picked_up_by(os.path.join(d, "src-fork-9951.jsonl"), d, REG) == ("f
 # G8-as-constraint bounded cross-project hook scan
 # ==============================================================================
 print("\n== Tasks 5-7 (v0.10.4): stalled driver / hold+delta notes / foreign gap scan ==")
+_repin()
 os.environ.pop("FA_HOLD_CAP_S", None)
 
 def _note(fn_name, *a):

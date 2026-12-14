@@ -1441,13 +1441,31 @@ def _stalled_driver_note(proj, registry_dir=None):
         if started_ms is None:
             continue  # not a live driver
         sp = _transcript_for_sid(succ, proj)
-        if not sp or not idle_since(sp, started_ms):
+        if not sp:
             continue
-        if (time.time() * 1000 - started_ms) < _stall_grace_s() * 1000:
+        # idle = no assistant work since the later of (process start, last work); a driver
+        # that emitted one early record and then hung IS stalled
+        last_work = started_ms
+        for rec in _records(sp):
+            m = rec.get("message") or {}
+            if m.get("role") != "assistant":
+                continue
+            ts = _parse_iso_utc(rec.get("timestamp"))
+            if ts is None:
+                continue
+            ms = ts.timestamp() * 1000
+            if ms > started_ms:
+                last_work = max(last_work, ms)
+        try:
+            grace = _stall_grace_s()
+        except ValueError as e:
+            _warn_once(_grace_warned, "resume-interrupted: %s" % e)
+            return None
+        if (time.time() * 1000 - last_work) < grace * 1000:
             continue  # inside the grace: a long turn reads as idle
         return ("driver %s is alive but idle since %s — the lineage may be unwatched; "
                 "check it before resuming anything."
-                % (succ[:8], datetime.datetime.fromtimestamp(started_ms / 1000).strftime("%H:%M")))
+                % (succ[:8], datetime.datetime.fromtimestamp(last_work / 1000).strftime("%H:%M")))
     return None
 
 
@@ -1466,16 +1484,24 @@ def _hold_delta_notes(proj):
     for fname in names:
         events = _read_lineage_journal(journal_root, fname[:-6])
         closed = {e.get("tk") for e in events if e.get("kind") in ("released", "cancelled")}
+        closed |= {e.get("tk") for e in events
+                   if e.get("kind") == "launch" and e.get("tk")}  # a launch closes its hold
+        seen_holds = set()
         for e in events:
             cap_at = _parse_iso_utc(e.get("cap_at"))
-            if (e.get("kind") == "held" and e.get("tk") and e.get("tk") not in closed
+            tk = e.get("tk")
+            if (e.get("kind") == "held" and tk and tk not in closed and tk not in seen_holds
                     and cap_at is not None and now > cap_at):
+                seen_holds.add(tk)
                 out.append("a takeover hold for %s expired at %s with no launch — the wall "
                            "may be unowned." % (str(e.get("sid", ""))[:8], e.get("cap_at")))
         acks = {e.get("delta_id") for e in events if e.get("kind") == "ack"}
+        seen_deltas = set()
         for e in events:
-            if (e.get("kind") == "delta" and e.get("delta_id") not in acks
+            did = e.get("delta_id")
+            if (e.get("kind") == "delta" and did and did not in acks and did not in seen_deltas
                     and e.get("what") in ("standdown", "handover", "resume", "delta")):
+                seen_deltas.add(did)
                 out.append("successor %s never acked the last handoff delta (%s)."
                            % (str(e.get("to", ""))[:8], e.get("what", "delta")))
     return out
@@ -1510,6 +1536,8 @@ def _foreign_gap_scan(proj, now=None, window_s=FOREIGN_GAP_WINDOW_S):
         except OSError:
             continue
         for f in files:
+            if "subagents" in os.path.realpath(f).split(os.sep):
+                continue  # same guard as the --all-projects path: never a session transcript
             mt = _safe_mtime(f)
             if mt < now - window_s:
                 continue  # outside the recency window — not a recovery target
@@ -1521,6 +1549,8 @@ def _foreign_gap_scan(proj, now=None, window_s=FOREIGN_GAP_WINDOW_S):
                 continue
             if session_live(_sid_of(f)) and not _terminal_kill(info):
                 continue
+            if not _terminal_kill(info) and _maybe_running(f, _registry_ok()):
+                continue  # registry silent + fresh transcript: may still be running
             if picked_up_by(f, pdir):
                 continue
             if best is None or mt > best[0] or (mt == best[0] and pdir < best[1]):
@@ -2241,7 +2271,7 @@ def _emit_auto(path, info, others, idle_notes=None, lineage=None, continuing=Non
                       "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}}))
 
 
-def _emit_orphaned_queued_notes(groups, idle_notes=None):
+def _emit_orphaned_queued_notes(groups, idle_notes=None, extra_lines=None):
     """Lightweight surfacing (NOT the full resume banner) of queued notes stranded in
     dead-end probe sessions typed AFTER the last clean substantive session. Distinct wording
     so it never reads as "resume a task" — there's no task to resume, just unacknowledged
@@ -2261,7 +2291,9 @@ def _emit_orphaned_queued_notes(groups, idle_notes=None):
             lines.append("  · (%s) \"%s\"" % (ts, _quote(note, 90)))
     for note in _idle_note_lines(idle_notes):
         lines.append(note)
-    lines += ["Ask me to help capture any of these as a follow-up, or say \"list interrupted\".", rule]
+    lines += ["Ask me to help capture any of these as a follow-up, or say \"list interrupted\"."]
+    lines.extend(extra_lines or [])
+    lines.append(rule)
     banner = "\n".join(lines)
     flat = "; ".join("\"%s\" (%s)" % (_norm(n)[:120], ts)
                      for _, ts, notes in groups for n in notes)
@@ -2275,6 +2307,8 @@ def _emit_orphaned_queued_notes(groups, idle_notes=None):
            % (total, "s" if total != 1 else "", flat))
     if idle_notes:
         ctx += " Also: " + " ".join(_idle_note_lines(idle_notes))
+    if extra_lines:
+        ctx += " " + " ".join(extra_lines)
     print(json.dumps({"systemMessage": banner,
                       "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}}))
 
@@ -2351,18 +2385,21 @@ def _emit_lineage_taken_over(f, succ_sid, idle_notes=None, reason="limit-kill",
                       "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}}))
 
 
-def _emit_idle_side_notes(idle_notes):
+def _emit_idle_side_notes(idle_notes, extra_lines=None):
     """v0.9.0: the lightweight notice when there is nothing to resume but sessions were
     resumed and have sat idle since — one side-note line per session, verbatim wording,
     never a resume offer."""
     rule = "─" * 46
     lines = [rule, "⏳ RESUMED BUT IDLE — no resume offer, just a heads-up"]
     lines.extend(_idle_note_lines(idle_notes))
+    lines.extend(extra_lines or [])
     lines.append(rule)
     ctx = ("resume-interrupted: %d session(s) in this project were resumed but have done "
            "nothing since their new process started: %s Surface this once as a suggestion; "
            "do not push, and do not offer them as resume candidates."
            % (len(idle_notes), " ".join(_idle_note_lines(idle_notes))))
+    if extra_lines:
+        ctx += " " + " ".join(extra_lines)
     print(json.dumps({"systemMessage": "\n".join(lines),
                       "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}}))
 
@@ -3194,11 +3231,11 @@ def _run_auto():
                 return
             groups = _orphaned_queued_notes(proj, sid)
             if groups:
-                _emit_orphaned_queued_notes(groups, idle_notes=idle)
+                _emit_orphaned_queued_notes(groups, idle_notes=idle, extra_lines=extra_lines)
                 printed = True
                 return
             if idle:
-                _emit_idle_side_notes(idle)
+                _emit_idle_side_notes(idle, extra_lines=extra_lines)
                 printed = True
             return
         others = sum(1 for f in _prior_files(proj, sid)
