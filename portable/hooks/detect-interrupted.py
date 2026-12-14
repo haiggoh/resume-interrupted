@@ -1131,9 +1131,10 @@ def _transcript_for_sid(sid, proj_dir):
     projects root (takeover successors may be launched from another cwd). Newest wins."""
     if not sid:
         return None
-    p = os.path.join(proj_dir, sid + ".jsonl")
-    if os.path.isfile(p):
-        return p
+    if proj_dir:
+        p = os.path.join(proj_dir, sid + ".jsonl")
+        if os.path.isfile(p):
+            return p
     try:
         cands = glob.glob(os.path.join(_projects_root(), "*", glob.escape(sid) + ".jsonl"))
     except Exception:
@@ -1179,6 +1180,33 @@ def _launch_route_for(journal_root, succ, tk):
 _OUTCOME_CACHE = {}
 
 
+def _takeover_count_for(journal_root, sid):
+    """How many real takeovers (paired launches) this sid has across its journals.
+    Pairing mirrors _find_takeover_successor: a launch pairs by tk with a wall naming sid
+    (a tk-less launch pairs with any tk-less wall of sid)."""
+    if not journal_root:
+        return 0
+    walls = _wall_events(journal_root, sid)
+    wall_tks = {ev.get("tk") for ev in walls if ev.get("tk")}
+    tkless_wall = any(not ev.get("tk") for ev in walls)
+    n = 0
+    try:
+        for fname in os.listdir(journal_root):
+            if not fname.endswith(".jsonl"):
+                continue
+            for ev in _read_lineage_journal(journal_root, fname[:-6]):
+                if ev.get("kind") != "launch" or not ev.get("successor"):
+                    continue
+                if ev.get("tk"):
+                    if ev.get("tk") in wall_tks:
+                        n += 1
+                elif tkless_wall:
+                    n += 1
+    except Exception:
+        pass
+    return n
+
+
 def takeover_outcome(path, proj_dir, registry_dir=None):
     """Classify this session's takeover evidence -> (outcome, succ|None, tip_tk|None).
 
@@ -1193,7 +1221,7 @@ def takeover_outcome(path, proj_dir, registry_dir=None):
     - failed: a successor was launched but is not live, did no work, and its transcript is
       older than the successor grace (the 4e8e3313 shape).
     """
-    ck = (path, _safe_mtime(path), proj_dir)
+    ck = (path, _safe_mtime(path), proj_dir, registry_dir)
     if ck in _OUTCOME_CACHE:
         return _OUTCOME_CACHE[ck]
     r = _takeover_outcome_uncached(path, proj_dir, registry_dir)
@@ -1208,11 +1236,15 @@ def _takeover_outcome_uncached(path, proj_dir, registry_dir):
         return ("none", None, None)
     walls = _wall_events(journal_root, sid)
     succ, _journal_sid, wall_ev = _find_takeover_successor(journal_root, sid)
-    if wall_ev is None and walls:
+    epoch_min = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
+    newest_wall = max(walls, key=lambda e: (_parse_iso_utc(e.get("ts")) or epoch_min)) if walls else None
+    if wall_ev is None and newest_wall is not None:
         # no launch paired: age the NEWEST wall event itself
-        epoch_min = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
-        wall_ev = max(walls, key=lambda e: (_parse_iso_utc(e.get("ts")) or epoch_min))
+        wall_ev = newest_wall
     wall_ts = _parse_iso_utc((wall_ev or {}).get("ts")) if wall_ev else None
+    # the unlaunched grace ages the NEWEST wall, not the paired one: a fresh wall whose
+    # capture is still in progress must not read as "unlaunched" via an older pair's age
+    newest_wall_ts = _parse_iso_utc((newest_wall or {}).get("ts")) if newest_wall else None
     floor = wall_ts
     root = _takeover_root_of(journal_root)
     tip = None
@@ -1240,16 +1272,19 @@ def _takeover_outcome_uncached(path, proj_dir, registry_dir):
     if _source_active_after(path, floor):
         return ("stale", succ, tip)
     wall_grace = _grace_s("RESUME_INTERRUPTED_WALL_GRACE_S", 600)
-    wall_age = ((datetime.datetime.now(datetime.timezone.utc) - wall_ts).total_seconds()
-                if wall_ts is not None else None)
+    wall_age = ((datetime.datetime.now(datetime.timezone.utc) - newest_wall_ts).total_seconds()
+                if newest_wall_ts is not None else None)
     tip_aborted = False
     if root and tip:
         lj = _pkg_json(root, tip, "launch.json")
-        # only an EXPLICIT aborted/refused window ("none") or a missing successor id
-        # counts — a launch.json without the window key is a real launch
-        if isinstance(lj, dict) and (lj.get("window") == "none"
-                                     or not lj.get("successor_session_id")):
+        # an aborted/refused takeover: explicit window "none", a launch.json with no
+        # successor id (real shape: outcome NOT_STARTED, successor_session_id null),
+        # or no launch.json at the chain tip at all
+        if not isinstance(lj, dict) or lj.get("window") == "none" \
+                or not lj.get("successor_session_id"):
             tip_aborted = True
+    if tip_aborted:
+        succ = None   # the chain tip's launch never happened — an older pair's succ is stale
     if (succ is None or tip_aborted) and wall_age is not None and wall_age > wall_grace:
         return ("unlaunched", None, tip)
     if not succ:
@@ -1426,8 +1461,8 @@ def _taken_over_session(proj, current_sid=None):
         wall_ev = None
         if journal_root:
             _s, _js, wall_ev = _find_takeover_successor(journal_root, _sid_of(f))
-        route = _launch_route_for(journal_root, succ, (wall_ev or {}).get("tk"))
-        n_later = max(0, len(_wall_events(journal_root, _sid_of(f))) - 1) if journal_root else 0
+        route = _launch_route_for(journal_root, succ, tip or (wall_ev or {}).get("tk"))
+        n_later = max(0, _takeover_count_for(journal_root, _sid_of(f)) - 1) if journal_root else 0
         return (f, info, succ, route, tip, n_later)
     return None
 
@@ -1477,7 +1512,7 @@ _PICKED_UP_CACHE = {}
 def picked_up_by(path, proj_dir, registry_dir=None):
     """Cached per (path, mtime) within a process — the hook/list paths call this per
     row, and each call re-classifies the transcript (O(rows) reads without this)."""
-    ck = (path, _safe_mtime(path))
+    ck = (path, _safe_mtime(path), proj_dir, registry_dir)
     if ck in _PICKED_UP_CACHE:
         return _PICKED_UP_CACHE[ck]
     r = _picked_up_by_uncached(path, proj_dir, registry_dir)
@@ -1902,16 +1937,16 @@ def _idle_note_lines(idle_notes):
     return out
 
 
+_grace_warned = {"done": False}
+
+
 def _outcome_safe(path, proj_dir, registry_dir=None):
     """takeover_outcome with the hook-path env contract: an invalid grace env writes one
-    stderr line (loud) and reads as no-takeover, never a silent default value."""
+    stderr line (loud, once per process) and reads as no-takeover, never a silent default."""
     try:
         return takeover_outcome(path, proj_dir, registry_dir)
     except ValueError as e:
-        try:
-            sys.stderr.write("resume-interrupted: %s\n" % e)
-        except Exception:
-            pass
+        _warn_once(_grace_warned, "resume-interrupted: %s" % e)
         return ("none", None, None)
 
 
@@ -2111,8 +2146,13 @@ def _emit_lineage_taken_over(f, succ_sid, idle_notes=None, reason="limit-kill",
     rule = "━" * 46
     if route == "resume":
         head = "⚡️ INTERRUPTED SESSION — driver relaunched"
-        state_line = "Driver %s is %s the work." % (
-            succ_sid[:8], "ALIVE and driving" if alive else "ended")
+        if alive:
+            state_line = "Driver %s is ALIVE and driving the work." % succ_sid[:8]
+        elif succ_work:
+            state_line = ("Driver %s ended after %d replies. Resume it: claude --resume %s"
+                          % (succ_sid[:8], succ_work, succ_sid))
+        else:
+            state_line = "Driver %s has ended." % succ_sid[:8]
     else:
         head = "⚡️ INTERRUPTED SESSION — taken over by a successor"
         if alive:
@@ -2127,7 +2167,7 @@ def _emit_lineage_taken_over(f, succ_sid, idle_notes=None, reason="limit-kill",
              "Last session (%s) %s." % (ts, cause),
              state_line]
     if n_later:
-        lines.append("· %d later takeover%s also exist; current driver %s."
+        lines.append("· %d other takeover%s exist in this lineage; current driver %s."
                      % (n_later, "s" if n_later != 1 else "", succ_sid[:8]))
     fresh = limit_constraint_stale(f)
     if fresh and fresh["stale"]:
@@ -2141,7 +2181,7 @@ def _emit_lineage_taken_over(f, succ_sid, idle_notes=None, reason="limit-kill",
            "session while the driver drives — look at the driver instead."
            % (ts, cause, succ_sid[:8], "alive" if alive else "ended"))
     if n_later:
-        ctx += " %d later takeover(s) also exist; current driver %s." % (n_later, succ_sid[:8])
+        ctx += " %d other takeover(s) exist in this lineage; current driver %s." % (n_later, succ_sid[:8])
     if not alive and succ_work:
         ctx += (" The driver ended after %d replies — resume it with: claude --resume %s"
                 % (succ_work, succ_sid))

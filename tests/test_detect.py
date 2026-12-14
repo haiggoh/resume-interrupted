@@ -2547,8 +2547,25 @@ out = run([], stdin=HOOKIN(d))
 o = json.loads(out) if out.strip() else {}
 banner = o.get("systemMessage", "")
 ctx = o.get("hookSpecificOutput", {}).get("additionalContext", "")
-check("later takeover" in (banner + ctx) and "succ-m-new-9004"[:8] in banner,
+check("other takeover" in (banner + ctx) and "succ-m-new-9004"[:8] in banner,
       "T1 hook: G12 multi-takeover journal -> count line + current driver named")
+
+# (11b) a NEWER unlaunched wall that is still inside the wall grace must NOT flag
+#       "unlaunched" (capture in progress) even when an older pair exists
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+root = _tk_root_with_journal("rootH-9101b", [
+    {"kind": "wall", "sid": "src-nw-9102b", "ts": _isots(_T10_KILL_TS - 7200), "tk": "tk-old-b", "line": 10},
+    {"kind": "launch", "tk": "tk-old-b", "successor": "succ-old-b-9103b", "ts": _isots(_T10_KILL_TS - 7100)},
+    {"kind": "wall", "sid": "src-nw-9102b", "ts": _isots(time.time() - 60), "tk": "tk-new-b", "line": 50},
+])
+_tk_pkg(root, "tk-old-b", "src-nw-9102b", _isots(_T10_KILL_TS - 7200), succ="succ-old-b-9103b")
+d = proj_with([("src-nw-9102b.jsonl", KILL_TS, OLD_MT),
+              ("succ-old-b-9103b.jsonl", WORK_SUCC, OLD_MT)])
+out = _out(os.path.join(d, "src-nw-9102b.jsonl"), d)
+check(out[0] != "unlaunched" and out[1] == "succ-old-b-9103b",
+      "T1: newer unlaunched wall inside the wall grace -> NOT unlaunched (the source worked "
+      "after the old floor, so its outcome is stale; the old pair/its successor are intact)")
 
 # (12) a route:"resume" relaunch is worded as driver, never "successor"
 clear_reg()
@@ -2567,6 +2584,24 @@ o = json.loads(out) if out.strip() else {}
 banner = o.get("systemMessage", "")
 check("driver" in banner.lower() and "successor" not in banner.lower(),
       "T1 hook: route resume relaunch is worded as driver, never 'successor'")
+
+# (12b) route:"resume" relaunch that ENDED: driver wording + work count + resume command
+clear_reg()
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+root = _tk_root_with_journal("rootH-9201", [
+    {"kind": "wall", "sid": "src-rr2-9202", "ts": _isots(_T10_KILL_TS - 30), "tk": "tk-rr2", "line": 50},
+    {"kind": "launch", "tk": "tk-rr2", "successor": "succ-rr2-9203",
+     "ts": _isots(_T10_KILL_TS - 29), "route": "resume"},
+])
+_tk_pkg(root, "tk-rr2", "src-rr2-9202", _isots(_T10_KILL_TS - 30), succ="succ-rr2-9203")
+d = proj_with([("src-rr2-9202.jsonl", KILL_TS, OLD_MT),
+              ("succ-rr2-9203.jsonl", with_ep(KILL_TS, "sdk-cli"), int(time.time()))])
+out = run([], stdin=HOOKIN(d))
+o = json.loads(out) if out.strip() else {}
+banner = o.get("systemMessage", "")
+check("driver" in banner.lower() and "successor" not in banner.lower()
+      and "ended after" in banner and "claude --resume succ-rr2-9203" in banner,
+      "T1 hook: ended route-resume driver -> driver wording + work count + full-sid resume command")
 
 print("\n%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)
