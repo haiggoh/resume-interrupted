@@ -2968,5 +2968,276 @@ if _save_proot is None:
 else:
     os.environ["RESUME_INTERRUPTED_PROJECTS_ROOT"] = _save_proot
 
+# ==============================================================================
+# (T7b) foreign-scan v0.10.5: wall-clock budget + newest-first early exit +
+#       temp-prefix skip. RED on 0.10.4: any call passing budget_s= raises
+#       TypeError (caught -> failed check, never a crash), RESUME_INTERRUPTED_
+#       FOREIGN_BUDGET_S is ignored, and the walk is neither ordered nor
+#       skipped. T7b-tie / T7b-vanish are regression guards: green on BOTH.
+# ==============================================================================
+print("\n== T7b: foreign-scan budget / newest-first / temp-skip (v0.10.5) ==")
+import contextlib
+
+def _t7b_call(*args, **kwargs):
+    """_foreign_gap_scan with TypeError containment: old code has no budget_s=,
+    and the RED for a new-API test must be a failed check, not a dead script."""
+    try:
+        return detect._foreign_gap_scan(*args, **kwargs)
+    except TypeError:
+        return "OLD-CODE-TYPEERROR"
+
+def _t7b_file(pdir, name, recs, mt):
+    p = os.path.join(pdir, name)
+    with open(p, "w") as fh:
+        for r in recs:
+            fh.write(json.dumps(r) + "\n")
+    os.utime(p, (mt, mt))
+    return p
+
+_T7B_SAVE = {k: os.environ.get(k) for k in (
+    "RESUME_INTERRUPTED_PROJECTS_ROOT", "RESUME_INTERRUPTED_STATE_DIR",
+    "RESUME_INTERRUPTED_SESSIONS_DIR", "FA_TAKEOVER_DIR",
+    "RESUME_INTERRUPTED_FOREIGN_BUDGET_S")}
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = tempfile.mkdtemp()
+os.environ["RESUME_INTERRUPTED_SESSIONS_DIR"] = tempfile.mkdtemp()
+os.environ["FA_TAKEOVER_DIR"] = tempfile.mkdtemp()
+os.environ.pop("RESUME_INTERRUPTED_FOREIGN_BUDGET_S", None)
+try:
+    # --- T7b-budget: budget_s bounds wall time even when every candidate is picked up
+    proot = tempfile.mkdtemp()
+    os.environ["RESUME_INTERRUPTED_PROJECTS_ROOT"] = proot
+    busy = os.path.join(proot, "-Users-x-busy")
+    os.makedirs(busy)
+    now_t = int(time.time())
+    for i in range(60):
+        _t7b_file(busy, "busy-%05d.jsonl" % i, KILL_TS, now_t - i)
+    real_picked = detect.picked_up_by
+    detect.__dict__["picked_up_by"] = lambda *a, **k: (time.sleep(0.2), ("picked-stub", "picked"))[1]
+    try:
+        t0 = time.monotonic()
+        r = _t7b_call(proot + "/-Users-x-cur", budget_s=0.5)
+        elapsed = time.monotonic() - t0
+    finally:
+        detect.__dict__["picked_up_by"] = real_picked
+    check(r is None and elapsed < 1.5,
+          "T7b-budget: budget_s=0.5 -> None within 1.5 s despite 60 picked-up candidates (elapsed %.2f)" % elapsed)
+
+    # --- T7b-newest-first: first survivor is the newest, ONE picked_up_by call (early exit)
+    proot = tempfile.mkdtemp()
+    os.environ["RESUME_INTERRUPTED_PROJECTS_ROOT"] = proot
+    d1 = os.path.join(proot, "-aaa-1")
+    d2 = os.path.join(proot, "-bbb-2")
+    d3 = os.path.join(proot, "-ccc-3")
+    for dd in (d1, d2, d3):
+        os.makedirs(dd)
+    _t7b_file(d1, "old-200.jsonl", KILL_TS, now_t - 200)
+    _t7b_file(d2, "mid-100.jsonl", KILL_TS, now_t - 100)
+    _t7b_file(d3, "new-0.jsonl", KILL_TS, now_t)
+    calls = {"n": 0}
+    def _counting_picked(*a, **k):
+        calls["n"] += 1
+        return real_picked(*a, **k)
+    detect.__dict__["picked_up_by"] = _counting_picked
+    try:
+        r = _t7b_call(proot + "/-Users-x-cur")
+    finally:
+        detect.__dict__["picked_up_by"] = real_picked
+    check(r is not None and os.path.basename(r[0]) == "new-0.jsonl" and calls["n"] == 1,
+          "T7b-newest-first: newest survivor, exactly 1 picked_up_by call (path=%s, calls=%d)"
+          % (os.path.basename(r[0]) if r is not None else "None", calls["n"]))
+
+    # --- T7b-tie: equal mtime -> lexicographically smallest project dir (guard, green on both)
+    proot = tempfile.mkdtemp()
+    os.environ["RESUME_INTERRUPTED_PROJECTS_ROOT"] = proot
+    da = os.path.join(proot, "-a")
+    dab = os.path.join(proot, "-a-b")
+    os.makedirs(da)
+    os.makedirs(dab)
+    mt_tie = int(time.time())
+    _t7b_file(da, "tie-a.jsonl", KILL_TS, mt_tie)
+    _t7b_file(dab, "tie-ab.jsonl", KILL_TS, mt_tie)
+    r = _t7b_call(proot + "/-Users-x-cur")
+    check(r is not None and os.path.basename(r[1]) == "-a",
+          "T7b-tie: equal mtime resolves to the smallest project dir (-a), got %s"
+          % (os.path.basename(r[1]) if r is not None else "None"))
+
+    # --- T7b-zero: budget 0 -> None, zero classify calls, zero directory access
+    proot = tempfile.mkdtemp()
+    os.environ["RESUME_INTERRUPTED_PROJECTS_ROOT"] = proot
+    dz = os.path.join(proot, "-Users-x-z")
+    os.makedirs(dz)
+    _t7b_file(dz, "zero-1.jsonl", KILL_TS, int(time.time()))
+    classify_calls = {"n": 0}
+    scandir_calls = {"n": 0}
+    real_classify = detect.classify
+    real_scandir = os.scandir
+    def _counting_classify(*a, **k):
+        classify_calls["n"] += 1
+        return real_classify(*a, **k)
+    def _counting_scandir(*a, **k):
+        scandir_calls["n"] += 1
+        return real_scandir(*a, **k)
+    detect.__dict__["classify"] = _counting_classify
+    os.scandir = _counting_scandir
+    try:
+        r = _t7b_call(proot + "/-Users-x-cur", budget_s=0)
+    finally:
+        detect.__dict__["classify"] = real_classify
+        os.scandir = real_scandir
+    check(r is None and classify_calls["n"] == 0 and scandir_calls["n"] == 0,
+          "T7b-zero: budget_s=0 -> None with zero classify and zero scandir calls (classify=%d scandir=%d)"
+          % (classify_calls["n"], scandir_calls["n"]))
+
+    # --- T7b-tmpskip: temp-prefix project dirs are skipped in the cross-project scan
+    proot = tempfile.mkdtemp()
+    os.environ["RESUME_INTERRUPTED_PROJECTS_ROOT"] = proot
+    dt1 = os.path.join(proot, "-private-var-folders-x")
+    dt2 = os.path.join(proot, "-tmp-y")
+    dn = os.path.join(proot, "-Users-x-norm")
+    for dd in (dt1, dt2, dn):
+        os.makedirs(dd)
+    _t7b_file(dt1, "temp-fresh.jsonl", KILL_TS, now_t)
+    _t7b_file(dt2, "temp-mid.jsonl", KILL_TS, now_t - 10)
+    _t7b_file(dn, "norm-old.jsonl", KILL_TS, now_t - 3600)
+    r = _t7b_call(proot + "/-Users-x-cur")
+    check(r is not None and os.path.basename(r[1]) == "-Users-x-norm",
+          "T7b-tmpskip: temp-prefix dirs skipped, normal dir's older session wins (got %s)"
+          % (os.path.basename(r[1]) if r is not None else "None"))
+    proot2 = tempfile.mkdtemp()
+    os.environ["RESUME_INTERRUPTED_PROJECTS_ROOT"] = proot2
+    dt3 = os.path.join(proot2, "-tmp-only")
+    os.makedirs(dt3)
+    _t7b_file(dt3, "temp-only.jsonl", KILL_TS, int(time.time()))
+    r2 = _t7b_call(proot2 + "/-Users-x-cur")
+    check(r2 is None, "T7b-tmpskip: only temp dirs present -> None (got %s)"
+          % ("a session" if r2 is not None else "None"))
+
+    # --- T7b-cap: the file cap keeps the NEWEST candidates, not the first in directory order
+    proot = tempfile.mkdtemp()
+    os.environ["RESUME_INTERRUPTED_PROJECTS_ROOT"] = proot
+    for i in range(5):
+        dd = os.path.join(proot, "-aaa-early-%d" % i)
+        os.makedirs(dd)
+        _t7b_file(dd, "early-%d.jsonl" % i, KILL_TS, now_t - 3600 - i)
+    dl = os.path.join(proot, "-zzz-late")
+    os.makedirs(dl)
+    _t7b_file(dl, "late-newest.jsonl", KILL_TS, now_t)
+    real_max = detect.FOREIGN_GAP_SCAN_MAX_FILES
+    detect.__dict__["FOREIGN_GAP_SCAN_MAX_FILES"] = 3
+    try:
+        r = _t7b_call(proot + "/-Users-x-cur")
+    finally:
+        detect.__dict__["FOREIGN_GAP_SCAN_MAX_FILES"] = real_max
+    check(r is not None and os.path.basename(r[0]) == "late-newest.jsonl",
+          "T7b-cap: cap=3 keeps the NEWEST 3 — the newest in the alphabetically last dir is found (got %s)"
+          % (os.path.basename(r[0]) if r is not None else "None"))
+
+    # --- T7b-vanish: candidate deleted between classification and the next (guard, green on both)
+    proot = tempfile.mkdtemp()
+    os.environ["RESUME_INTERRUPTED_PROJECTS_ROOT"] = proot
+    dv = os.path.join(proot, "-Users-x-vanish")
+    dw = os.path.join(proot, "-Users-x-keep")
+    os.makedirs(dv)
+    os.makedirs(dw)
+    vanishing = _t7b_file(dv, "vanish-probe.jsonl", PROBE, now_t - 5)
+    keeper = _t7b_file(dw, "keep-interrupted.jsonl", KILL_TS, now_t - 60)
+    real_classify = detect.classify
+    def _vanish_classify(f, *a, **k):
+        info = real_classify(f, *a, **k)
+        if f == vanishing:
+            os.remove(vanishing)
+        return info
+    detect.__dict__["classify"] = _vanish_classify
+    try:
+        try:
+            r = _t7b_call(proot + "/-Users-x-cur")
+        except Exception:
+            r = None
+    finally:
+        detect.__dict__["classify"] = real_classify
+    check(r is not None and r[0] == keeper,
+          "T7b-vanish: deleted candidate skipped without a crash, remaining candidate found (got %s)"
+          % (os.path.basename(r[0]) if r is not None else "None"))
+
+    # --- T7b-env: _budget_from_env() parsing; the warning is once-per-process by spec,
+    #     so only the FIRST invalid value asserts the stderr mention.
+    fn = getattr(detect, "_budget_from_env", None)
+    if fn is None:
+        check(False, "T7b-env: _budget_from_env() exists (old code: absent)")
+    else:
+        save_v = os.environ.get("RESUME_INTERRUPTED_FOREIGN_BUDGET_S")
+        try:
+            os.environ["RESUME_INTERRUPTED_FOREIGN_BUDGET_S"] = "abc"
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                v = fn()
+            check(v == 2.0 and "RESUME_INTERRUPTED_FOREIGN_BUDGET_S" in err.getvalue(),
+                  "T7b-env: 'abc' -> default 2.0 + stderr names the variable (v=%r)" % v)
+            os.environ["RESUME_INTERRUPTED_FOREIGN_BUDGET_S"] = "-1"
+            v = fn()
+            check(v == 2.0, "T7b-env: '-1' -> default 2.0 (v=%r)" % v)
+            os.environ["RESUME_INTERRUPTED_FOREIGN_BUDGET_S"] = "0"
+            v = fn()
+            check(v == 0.0, "T7b-env: '0' is valid -> 0.0 (v=%r)" % v)
+            os.environ["RESUME_INTERRUPTED_FOREIGN_BUDGET_S"] = "1.5"
+            v = fn()
+            check(v == 1.5, "T7b-env: '1.5' -> 1.5 (v=%r)" % v)
+            os.environ.pop("RESUME_INTERRUPTED_FOREIGN_BUDGET_S", None)
+            v = fn()
+            check(v == 2.0, "T7b-env: unset -> default 2.0 (v=%r)" % v)
+        finally:
+            if save_v is None:
+                os.environ.pop("RESUME_INTERRUPTED_FOREIGN_BUDGET_S", None)
+            else:
+                os.environ["RESUME_INTERRUPTED_FOREIGN_BUDGET_S"] = save_v
+
+    # --- T7b-default-path: the real entrypoint reaches the scan branch and honours the budget
+    proot = tempfile.mkdtemp()
+    cur = os.path.join(proot, "-Users-x-curt")
+    frn = os.path.join(proot, "-Users-x-foreign")
+    os.makedirs(cur)
+    os.makedirs(frn)
+    clean_cur = _t7b_file(cur, "clean-current.jsonl", CLEAN, now_t - 30)
+    # a resumed-but-idle local session: with path=None and nothing else to say, bare
+    # extra_lines are dropped (_run_auto's not-path chain) — the idle branch is what
+    # carries the Cross-project line to stdout (_emit_idle_side_notes renders extra_lines)
+    _t7b_file(cur, "idle-resumed.jsonl", KILL_TS, now_t - 120)
+    _t7b_file(frn, "foreign-fresh.jsonl", KILL_TS, now_t)
+    tmpd = tempfile.mkdtemp()
+    flaggedir = os.path.join(tmpd, "claude-sessionstart-banners")
+    os.makedirs(flaggedir)
+    open(os.path.join(flaggedir, "probe-newpath.no-hidden-changes.done"), "w").close()
+    sessdir = tempfile.mkdtemp()
+    with open(os.path.join(sessdir, "idle-resumed.json"), "w") as fh:
+        json.dump({"pid": MY_PID, "sessionId": "idle-resumed", "startedAt": _T10_LIVE_MS}, fh)
+    hookenv = dict(os.environ)
+    hookenv.update({
+        "RESUME_INTERRUPTED_PROJECTS_ROOT": proot,
+        "RESUME_INTERRUPTED_STATE_DIR": tempfile.mkdtemp(),
+        "RESUME_INTERRUPTED_SESSIONS_DIR": sessdir,
+        "FA_TAKEOVER_DIR": tempfile.mkdtemp(),
+        "TMPDIR": tmpd,
+    })
+    hookenv.pop("RESUME_INTERRUPTED_FOREIGN_BUDGET_S", None)
+    stdin_json = json.dumps({"session_id": "probe-newpath", "transcript_path": clean_cur,
+                             "source": "startup", "cwd": cur})
+    p1 = subprocess.run([sys.executable, SCRIPT], input=stdin_json, capture_output=True,
+                        text=True, env=hookenv, timeout=60)
+    check(p1.returncode == 0 and "Cross-project" in p1.stdout
+          and "-Users-x-foreign" in p1.stdout and "foreign-fresh" in p1.stdout,
+          "T7b-default-path: scan branch reached from the real entrypoint (rc=%d, cross=%s)"
+          % (p1.returncode, "Cross-project" in p1.stdout))
+    hookenv["RESUME_INTERRUPTED_FOREIGN_BUDGET_S"] = "0"
+    p2 = subprocess.run([sys.executable, SCRIPT], input=stdin_json, capture_output=True,
+                        text=True, env=hookenv, timeout=60)
+    check(p2.returncode == 0 and "Cross-project" not in p2.stdout,
+          "T7b-default-path: budget 0 -> no cross-project line, exit 0 (rc=%d)" % p2.returncode)
+finally:
+    for k, v in _T7B_SAVE.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+
 print("\n%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)
