@@ -1579,11 +1579,11 @@ def _t10_reg(sid, started_ms):
     reg_entry("t10-%s.json" % sid, {"pid": MY_PID, "sessionId": sid, "startedAt": started_ms})
 
 
-def _boot_started_ms():
-    """A stable LIVE registry entry: pid 1's ps etime gives its start, so ps-start
+def _boot_started_ms(pid=1):
+    """A stable LIVE registry entry: the pid's ps etime gives its start, so ps-start
     matching holds for the whole suite however long the run lasts (pid 1 always exists)."""
     try:
-        out = subprocess.run(["ps", "-o", "etime=", "-p", "1"],
+        out = subprocess.run(["ps", "-o", "etime=", "-p", str(pid)],
                              capture_output=True, text=True, timeout=5).stdout.strip()
         days = 0
         rest = out
@@ -1597,6 +1597,12 @@ def _boot_started_ms():
         return (time.time() - elapsed) * 1000
     except Exception:
         return time.time() * 1000
+
+
+_T10_LIVE_MS = _boot_started_ms(MY_PID)   # the suite's own ps-visible start: matches MY_PID
+                                          # entries however long the run lasts (a wall-clock
+                                          # 'now' drifts past START_MATCH_TOLERANCE_MS on a
+                                          # slow run — measured 427/11 on 2026-12-16)
 
 
 def _reg_live_pid1(sid):
@@ -1616,7 +1622,7 @@ def _t10_journal(root_sid, events):
 
 # --- test_resumed_after_kill_not_a_candidate -------------------------------------------
 d = proj_with([("sidresumed-1111.jsonl", KILL_TS, int(_T10_KILL_TS))])
-_t10_reg("sidresumed-1111", _T10_NOW_MS)     # live process, started AFTER the kill
+_t10_reg("sidresumed-1111", _T10_LIVE_MS)    # live process, started AFTER the kill
 check(detect.resumed_after_kill("sidresumed-1111", _T10_KILL_DT, REG) is True,
       "test_resumed_after_kill_not_a_candidate: live entry with startedAt after the kill -> resumed")
 _real_ps = detect._ps_start_matches
@@ -1629,7 +1635,7 @@ try:
           "test_resumed_after_kill_not_a_candidate: no matching entry -> not resumed")
 finally:
     detect.__dict__["_ps_start_matches"] = _real_ps
-    _t10_reg("sidresumed-1111", _T10_NOW_MS)   # restore the resumed shape for the surface check
+    _t10_reg("sidresumed-1111", _T10_LIVE_MS)  # restore the resumed shape for the surface check
 doc = json.loads(launch(["list", "--dir", d, "--json"])[0])
 flagged = [i for i in doc["items"] if i["session_id"] == "sidresumed-1111"]
 check(len(flagged) == 1 and flagged[0]["picked_up_by"] == {"by": "sidresumed-1111", "how": "resumed"},
@@ -1642,7 +1648,7 @@ check("do it" not in out_text and "No interrupted session" in rec_text,
 # --- test_resumed_idle_side_note_text_verbatim -----------------------------------------
 clear_reg()
 d = proj_with([("sididle-3333.jsonl", KILL_TS, int(_T10_KILL_TS))])
-_t10_reg("sididle-3333", _T10_NOW_MS)        # resumed now, transcript ends at the kill -> idle
+_t10_reg("sididle-3333", _T10_LIVE_MS)       # resumed at suite start, transcript ends at the kill -> idle
 os.makedirs(os.path.join(d, "sididle-3333"))
 with open(os.path.join(d, "sididle-3333", "custom-title.json"), "w") as fh:
     json.dump({"customTitle": "Fix the parser"}, fh)
@@ -1651,7 +1657,7 @@ out = run([], stdin=json.dumps({"transcript_path": os.path.join(d, "NEW.jsonl"),
 o = json.loads(out)
 banner = o.get("systemMessage", "")
 expected = ("Fix the parser (sididle-) was resumed at %s but has done nothing since. "
-            "You may want to look at it." % _dt.datetime.fromtimestamp(_T10_NOW_MS / 1000).strftime("%H:%M"))
+            "You may want to look at it." % _dt.datetime.fromtimestamp(_T10_LIVE_MS / 1000).strftime("%H:%M"))
 check(expected in banner, "test_resumed_idle_side_note_text_verbatim: verbatim side note in the banner")
 check(o.get("hookSpecificOutput", {}).get("additionalContext", "").find("has done nothing since") >= 0,
       "test_resumed_idle_side_note_text_verbatim: side note also reaches additionalContext")
@@ -1662,7 +1668,7 @@ check("INTERRUPTED SESSION" not in banner,
 clear_reg()
 d = proj_with([("sididle-4444.jsonl", KILL_TS, int(_T10_KILL_TS)),
                ("stalled-5555.jsonl", STALL, int(_T10_KILL_TS - 60))])
-_t10_reg("sididle-4444", _T10_NOW_MS)
+_t10_reg("sididle-4444", _T10_LIVE_MS)
 out = run([], stdin=json.dumps({"transcript_path": os.path.join(d, "NEW.jsonl"),
                                 "session_id": "NEW", "source": "startup"}))
 banner = json.loads(out).get("systemMessage", "")
@@ -1892,7 +1898,7 @@ check(rc == 0 and detect.picked_up_by(os.path.join(d, "both-2727.jsonl"), d, REG
 clear_reg()
 os.environ["FA_TAKEOVER_DIR"] = os.environ["FA_TAKEOVER_DIR"]  # journal still present
 d = proj_with([("both-3030.jsonl", KILL_TS, int(_T10_KILL_TS))])
-_t10_reg("both-3030", _T10_NOW_MS)
+_t10_reg("both-3030", _T10_LIVE_MS)
 out, _, rc = launch(["mark-picked-up", "both-3030", "--by", "picker-3131"])
 _t10_journal("rootP-2626", [{"kind": "wall", "sid": "both-3030", "ts": _isots(_T10_KILL_TS)},
                             {"kind": "launch", "tk": "tk9", "successor": "succ-2828",
@@ -1958,7 +1964,7 @@ os.environ["FA_TAKEOVER_DIR"] = os.path.join(tempfile.mkdtemp(), "absent")
 d = proj_with([("clean-3939.jsonl", CLEAN, int(_T10_KILL_TS - 3600)),
                ("probe-4040.jsonl", PROBE_WITH_NOTE, int(_T10_KILL_TS - 1800)),
                ("sididle-4142.jsonl", KILL_TS, int(_T10_KILL_TS - 7200))])
-_t10_reg("sididle-4142", _T10_NOW_MS)
+_t10_reg("sididle-4142", _T10_LIVE_MS)
 out = run([], stdin=json.dumps({"transcript_path": os.path.join(d, "NEW.jsonl"),
                                 "session_id": "NEW", "source": "startup"}))
 banner = json.loads(out).get("systemMessage", "")
@@ -2592,7 +2598,7 @@ root = _tk_root_with_journal("rootH-9001", [
 ])
 _tk_pkg(root, "tk-m-old", "src-multi-9002", _isots(_T10_KILL_TS - 7200), succ="succ-m-old-9003")
 _tk_pkg(root, "tk-m-new", "src-multi-9002", _isots(_T10_KILL_TS - 30), succ="succ-m-new-9004")
-_t10_reg("succ-m-new-9004", _T10_NOW_MS)
+_t10_reg("succ-m-new-9004", _T10_LIVE_MS)
 d = proj_with([("src-multi-9002.jsonl", KILL_TS, OLD_MT),
               ("succ-m-new-9004.jsonl", WORK_SUCC, int(time.time()))])
 out = run([], stdin=HOOKIN(d))
@@ -2628,7 +2634,7 @@ root = _tk_root_with_journal("rootH-9101", [
      "ts": _isots(_T10_KILL_TS - 29), "route": "resume"},
 ])
 _tk_pkg(root, "tk-rr", "src-rr-9102", _isots(_T10_KILL_TS - 30), succ="succ-rr-9103")
-_t10_reg("succ-rr-9103", _T10_NOW_MS)
+_t10_reg("succ-rr-9103", _T10_LIVE_MS)
 d = proj_with([("src-rr-9102.jsonl", KILL_TS, OLD_MT),
               ("succ-rr-9103.jsonl", WORK_SUCC, int(time.time()))])
 out = run([], stdin=HOOKIN(d))
@@ -2749,7 +2755,7 @@ root = _tk_root_with_journal("rootU-9801", [
     {"kind": "wall", "sid": "src-ul2-9802", "ts": _isots(_T10_KILL_TS - 60), "tk": "tk-new2", "line": 50},
 ])
 _tk_pkg(root, "tk-old2", "src-ul2-9802", _isots(_T10_KILL_TS - 7200), succ="succ-old2-9803")
-_t10_reg("succ-old2-9803", _T10_NOW_MS)
+_t10_reg("succ-old2-9803", _T10_LIVE_MS)
 d = proj_with([("src-ul2-9802.jsonl", KILL_TS, OLD_MT),
               ("succ-old2-9803.jsonl", WORK_SUCC, OLD_MT)])
 out = _out(os.path.join(d, "src-ul2-9802.jsonl"), d)
