@@ -3119,9 +3119,16 @@ try:
         dd = os.path.join(proot, "-aaa-early-%d" % i)
         os.makedirs(dd)
         _t7b_file(dd, "early-%d.jsonl" % i, KILL_TS, now_t - 3600 - i)
-    dl = os.path.join(proot, "-zzz-late")
+        os.utime(dd, (now_t - 7200, now_t - 7200))  # AFTER the write: creating a file bumps
+    dl = os.path.join(proot, "-zzz-late")  # the dir mtime, which would erase this ordering
     os.makedirs(dl)
     _t7b_file(dl, "late-newest.jsonl", KILL_TS, now_t)
+    # The late dir carries the OLDEST dir-mtime (set last, after its file): under M5
+    # (candidate sort removed) the dir-mtime order puts it last, the early dirs fill the
+    # cap of 3, and the newest file is never classified — RED deterministically, with no
+    # reliance on scandir order (battery attempts 3-4: APFS order is neither creation
+    # order nor name order; and file writes bump dir mtimes).
+    os.utime(dl, (now_t - 10800, now_t - 10800))
     real_max = detect.FOREIGN_GAP_SCAN_MAX_FILES
     detect.__dict__["FOREIGN_GAP_SCAN_MAX_FILES"] = 3
     try:
