@@ -3012,15 +3012,23 @@ try:
     for i in range(60):
         _t7b_file(busy, "busy-%05d.jsonl" % i, KILL_TS, now_t - i)
     real_picked = detect.picked_up_by
-    detect.__dict__["picked_up_by"] = lambda *a, **k: (time.sleep(0.2), ("picked-stub", "picked"))[1]
+    picks = {"n": 0}
+    def _picking_stub(*a, **k):
+        picks["n"] += 1
+        return (time.sleep(0.2), ("picked-stub", "picked"))[1]
+    detect.__dict__["picked_up_by"] = _picking_stub
     try:
         t0 = time.monotonic()
         r = _t7b_call(proot + "/-Users-x-cur", budget_s=0.5)
         elapsed = time.monotonic() - t0
     finally:
         detect.__dict__["picked_up_by"] = real_picked
-    check(r is None and elapsed < 1.5,
-          "T7b-budget: budget_s=0.5 -> None within 1.5 s despite 60 picked-up candidates (elapsed %.2f)" % elapsed)
+    # Lower bound (M1 QC R1, sharper form): with 60 candidates the budget MUST actually be
+    # consumed — an implementation that returned None instantly would pass a bare elapsed<1.5.
+    # picks>=1 kept loose (not >=2): a slow classify under load legitimately leaves fewer picks.
+    check(r is None and elapsed < 1.5 and elapsed >= 0.45 and picks["n"] >= 1,
+          "T7b-budget: budget_s=0.5 -> None, budget actually consumed (elapsed %.2f, picks %d)"
+          % (elapsed, picks["n"]))
 
     # --- T7b-newest-first: first survivor is the newest, ONE picked_up_by call (early exit)
     proot = tempfile.mkdtemp()
@@ -3054,12 +3062,17 @@ try:
     os.makedirs(da)
     os.makedirs(dab)
     mt_tie = int(time.time())
-    _t7b_file(da, "tie-a.jsonl", KILL_TS, mt_tie)
+    # tie-b created BEFORE tie-a (creation order != sorted order, so a sort key that drops
+    # the path component reads listdir order and picks tie-b — M1 QC R3, intra-dir tie)
     _t7b_file(dab, "tie-ab.jsonl", KILL_TS, mt_tie)
+    _t7b_file(da, "tie-b.jsonl", KILL_TS, mt_tie)
+    _t7b_file(da, "tie-a.jsonl", KILL_TS, mt_tie)
     r = _t7b_call(proot + "/-Users-x-cur")
-    check(r is not None and os.path.basename(r[1]) == "-a",
-          "T7b-tie: equal mtime resolves to the smallest project dir (-a), got %s"
-          % (os.path.basename(r[1]) if r is not None else "None"))
+    check(r is not None and os.path.basename(r[1]) == "-a"
+          and os.path.basename(r[0]) == "tie-a.jsonl",
+          "T7b-tie: equal mtime -> smallest project dir (-a) AND smallest path in it (got %s / %s)"
+          % (os.path.basename(r[1]) if r is not None else "None",
+             os.path.basename(r[0]) if r is not None else "None"))
 
     # --- T7b-zero: budget 0 -> None, zero classify calls, zero directory access
     proot = tempfile.mkdtemp()
@@ -3080,24 +3093,36 @@ try:
     detect.__dict__["classify"] = _counting_classify
     os.scandir = _counting_scandir
     try:
-        r = _t7b_call(proot + "/-Users-x-cur", budget_s=0)
+        r0 = _t7b_call(proot + "/-Users-x-cur", budget_s=0)
+        c0, s0 = classify_calls["n"], scandir_calls["n"]
+        classify_calls["n"] = 0
+        scandir_calls["n"] = 0
+        rn = _t7b_call(proot + "/-Users-x-cur", budget_s=-1)
+        cn, sn = classify_calls["n"], scandir_calls["n"]
     finally:
         detect.__dict__["classify"] = real_classify
         os.scandir = real_scandir
-    check(r is None and classify_calls["n"] == 0 and scandir_calls["n"] == 0,
+    check(r0 is None and c0 == 0 and s0 == 0,
           "T7b-zero: budget_s=0 -> None with zero classify and zero scandir calls (classify=%d scandir=%d)"
-          % (classify_calls["n"], scandir_calls["n"]))
+          % (c0, s0))
+    check(rn is None and cn == 0 and sn == 0,
+          "T7b-zero: budget_s=-1 -> None with zero classify and zero scandir calls (classify=%d scandir=%d)"
+          % (cn, sn))
 
     # --- T7b-tmpskip: temp-prefix project dirs are skipped in the cross-project scan
     proot = tempfile.mkdtemp()
     os.environ["RESUME_INTERRUPTED_PROJECTS_ROOT"] = proot
     dt1 = os.path.join(proot, "-private-var-folders-x")
     dt2 = os.path.join(proot, "-tmp-y")
+    dtv = os.path.join(proot, "-var-folders-w")
+    dtp = os.path.join(proot, "-private-tmp-v")
     dn = os.path.join(proot, "-Users-x-norm")
-    for dd in (dt1, dt2, dn):
+    for dd in (dt1, dt2, dtv, dtp, dn):
         os.makedirs(dd)
     _t7b_file(dt1, "temp-fresh.jsonl", KILL_TS, now_t)
     _t7b_file(dt2, "temp-mid.jsonl", KILL_TS, now_t - 10)
+    _t7b_file(dtv, "temp-var.jsonl", KILL_TS, now_t - 20)
+    _t7b_file(dtp, "temp-ptmp.jsonl", KILL_TS, now_t - 30)
     _t7b_file(dn, "norm-old.jsonl", KILL_TS, now_t - 3600)
     r = _t7b_call(proot + "/-Users-x-cur")
     check(r is not None and os.path.basename(r[1]) == "-Users-x-norm",
@@ -3150,10 +3175,11 @@ try:
     keeper = _t7b_file(dw, "keep-interrupted.jsonl", KILL_TS, now_t - 60)
     real_classify = detect.classify
     def _vanish_classify(f, *a, **k):
-        info = real_classify(f, *a, **k)
         if f == vanishing:
-            os.remove(vanishing)
-        return info
+            os.remove(vanishing)  # deleted BETWEEN collection and classification — the plan's
+        return real_classify(f, *a, **k)  # exact scenario (Review Focus 5): _records' OSError
+        # guard must turn this into an empty read, never a crash (M1 QC R8; no production
+        # change needed — verified by this test going green)
     detect.__dict__["classify"] = _vanish_classify
     try:
         try:
@@ -3181,8 +3207,13 @@ try:
             check(v == 2.0 and "RESUME_INTERRUPTED_FOREIGN_BUDGET_S" in err.getvalue(),
                   "T7b-env: 'abc' -> default 2.0 + stderr names the variable (v=%r)" % v)
             os.environ["RESUME_INTERRUPTED_FOREIGN_BUDGET_S"] = "-1"
-            v = fn()
-            check(v == 2.0, "T7b-env: '-1' -> default 2.0 (v=%r)" % v)
+            detect.__dict__["_FOREIGN_BUDGET_WARNED"]["done"] = False  # once-latch: reset so the
+            err = io.StringIO()  # negative branch's OWN warning is observable (M1 QC R7)
+            with contextlib.redirect_stderr(err):
+                v = fn()
+            detect.__dict__["_FOREIGN_BUDGET_WARNED"]["done"] = True  # re-latch for later cases
+            check(v == 2.0 and "RESUME_INTERRUPTED_FOREIGN_BUDGET_S" in err.getvalue(),
+                  "T7b-env: '-1' -> default 2.0 + stderr names the variable (v=%r)" % v)
             os.environ["RESUME_INTERRUPTED_FOREIGN_BUDGET_S"] = "0"
             v = fn()
             check(v == 0.0, "T7b-env: '0' is valid -> 0.0 (v=%r)" % v)
