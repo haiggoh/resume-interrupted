@@ -99,6 +99,7 @@ confident, wrong caution.
 |---|---|---|
 | `RESUME_INTERRUPTED_RESET_UTC_HOUR` | `0` | Hour (UTC) the provider's allowance resets |
 | `RESUME_INTERRUPTED_RESET_PROPAGATION_MIN` | `10` | Minutes of propagation lag after that hour, part of the boundary rather than an error bar around it |
+| `RESUME_INTERRUPTED_FOREIGN_BUDGET_S` | `2.0` | Wall-clock seconds for the SessionStart hook's cross-project "interrupted and unowned" scan; `0` skips the scan; invalid or negative warns once and uses the default |
 
 ## Relationship to waypoints
 

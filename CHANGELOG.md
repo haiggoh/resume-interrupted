@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.10.5] — 2026-12-16 — bounded cross-project scan
+
+- The hook-path cross-project scan (the "interrupted and unowned" line) is bounded by a
+  wall-clock budget instead of only a file count: `FOREIGN_GAP_BUDGET_S` (default 2.0 s,
+  env `RESUME_INTERRUPTED_FOREIGN_BUDGET_S`; `0` skips the scan; invalid or negative warns
+  once naming the variable and uses the default). The deadline is checked per project dir,
+  before each classify and before each pickup check, so the bound is budget plus one
+  candidate; on expiry the scan returns nothing, fail-open. Measured on the live corpus
+  (7,061 project dirs): the scan branch fell from 24.5–82 s profiles to 0.50–0.54 s wall.
+- The scan is newest-first with early exit: candidates are collected by stat only, sorted
+  (newest mtime, then project dir, then path), and classified in that order — the first
+  survivor is by construction the newest, and pickup detection stops after one call. The
+  400-file cap now keeps the NEWEST 400 candidates (it bounds work; the budget bounds time).
+- Behaviour change: temp-prefix project dirs (`-private-var-folders-`, `-var-folders-`,
+  `-private-tmp-`, `-tmp-` — ~98% of the corpus, measured) are skipped by the cross-project
+  scan only, so a session whose cwd was a temp dir is never surfaced by the cross-project
+  line (it still appears in `interrupted --all-projects`); equal-mtime ties inside one
+  project dir now resolve to the smallest path instead of listdir order.
+
 ## [0.10.4] — 2026-12-14 — handover gaps: failed takeovers, unlaunched walls and driver-aware notices
 
 ### Changed — a takeover suppresses only while it is EFFECTIVE; the notice names the driver's real state

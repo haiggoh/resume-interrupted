@@ -1509,28 +1509,85 @@ def _hold_delta_notes(proj):
 
 FOREIGN_GAP_WINDOW_S = 48 * 3600
 # Work cap on the hook-path cross-project scan: classify parses whole transcripts, so the
-# in-window file count is bounded (the 120 s startup ceiling is a hard constraint).
+# in-window file count is bounded. Since 0.10.5 the TIME bound is FOREIGN_GAP_BUDGET_S
+# (wall clock); this cap only bounds how many candidates get classified — and it keeps
+# the NEWEST 400, not the first 400 in directory order.
 FOREIGN_GAP_SCAN_MAX_FILES = 400
 
+# Project dirs Claude Code creates for throwaway sessions (probe/bash cwd's) — skipped in
+# the CROSS-PROJECT scan only (measured 2026-12-16: ~98% of ~/.claude/projects dirs).
+# The current project and the CLI --all-projects walk are untouched (plan R1).
+_FOREIGN_TEMP_PREFIXES = ("-private-var-folders-", "-var-folders-", "-private-tmp-", "-tmp-")
 
-def _foreign_gap_scan(proj, now=None, window_s=FOREIGN_GAP_WINDOW_S):
+_FOREIGN_GAP_BUDGET_DEFAULT_S = 2.0
+_FOREIGN_BUDGET_WARNED = {"done": False}
+
+
+def _budget_from_env():
+    """RESUME_INTERRUPTED_FOREIGN_BUDGET_S, seconds — the cross-project scan's wall-clock
+    budget. Invalid or negative: warn once naming the variable, use the default.
+    0 is valid and means 'skip the scan'."""
+    raw = os.environ.get("RESUME_INTERRUPTED_FOREIGN_BUDGET_S")
+    if raw is None or raw == "":
+        return _FOREIGN_GAP_BUDGET_DEFAULT_S
+    try:
+        v = float(raw)
+    except ValueError:
+        _warn_once(_FOREIGN_BUDGET_WARNED,
+                   "RESUME_INTERRUPTED_FOREIGN_BUDGET_S=%r is not a number — using the default %s s"
+                   % (raw, _FOREIGN_GAP_BUDGET_DEFAULT_S))
+        return _FOREIGN_GAP_BUDGET_DEFAULT_S
+    if v < 0:
+        _warn_once(_FOREIGN_BUDGET_WARNED,
+                   "RESUME_INTERRUPTED_FOREIGN_BUDGET_S=%r is negative — using the default %s s"
+                   % (raw, _FOREIGN_GAP_BUDGET_DEFAULT_S))
+        return _FOREIGN_GAP_BUDGET_DEFAULT_S
+    return v
+
+
+FOREIGN_GAP_BUDGET_S = _budget_from_env()
+
+
+def _foreign_gap_scan(proj, now=None, window_s=FOREIGN_GAP_WINDOW_S, budget_s=None):
     """G8-as-a-constraint: ONE bounded extra pass over OTHER project dirs (the hook path
     only; the CLI keeps full --all-projects walks). Returns (path, pdir, info) for the
-    newest interrupted, unowned, in-window session, or None. mtime ties resolve to the
-    lexicographically smallest project path. The 120 s ceiling this replaces is a
-    measurement-of-record claim; the fixture's < 5 s assertion is a proxy only."""
+    newest interrupted, unowned, in-window session, or None — fail-open, never raises
+    into the session. Newest-first with early exit: candidates are collected by mtime
+    (stat only), sorted (-mtime, pdir, path), and classified in that order, so the FIRST
+    survivor is by construction the newest; a same-mtime tie resolves to the smallest
+    project DIR (pdir), and inside one dir to the smallest path (was listdir order).
+    The wall-clock budget (FOREIGN_GAP_BUDGET_S; env RESUME_INTERRUPTED_FOREIGN_BUDGET_S)
+    bounds the pass: the deadline is checked per project dir, before each classify and
+    before each picked_up_by, so the bound is budget plus one candidate. On expiry it
+    returns nothing. Temp-prefix project dirs are skipped here only."""
+    effective = FOREIGN_GAP_BUDGET_S if budget_s is None else budget_s
+    if effective <= 0:
+        return None
+    deadline = time.monotonic() + effective
     now = time.time() if now is None else now
     root = _projects_root()
     try:
-        dirs = sorted(os.listdir(root))
+        entries = list(os.scandir(root))
     except OSError:
         return None
-    best = None
-    classified = 0
-    for name in dirs:
-        pdir = os.path.join(root, name)
-        if os.path.normpath(pdir) == os.path.normpath(proj) or not os.path.isdir(pdir):
+    norm_proj = os.path.normpath(proj)
+    dirs = []
+    for e in entries:
+        if e.name.startswith(_FOREIGN_TEMP_PREFIXES):
             continue
+        pdir = os.path.join(root, e.name)
+        if os.path.normpath(pdir) == norm_proj or not e.is_dir():
+            continue
+        try:
+            dmt = e.stat().st_mtime
+        except OSError:
+            continue
+        dirs.append((dmt, pdir))
+    dirs.sort(key=lambda t: -t[0])
+    cands = []
+    for _, pdir in dirs:
+        if time.monotonic() > deadline:
+            break
         try:
             files = [os.path.join(pdir, f) for f in os.listdir(pdir) if f.endswith(".jsonl")]
         except OSError:
@@ -1541,23 +1598,24 @@ def _foreign_gap_scan(proj, now=None, window_s=FOREIGN_GAP_WINDOW_S):
             mt = _safe_mtime(f)
             if mt < now - window_s:
                 continue  # outside the recency window — not a recovery target
-            if classified >= FOREIGN_GAP_SCAN_MAX_FILES:
-                break   # work cap: startup latency is a hard constraint, not a best effort
-            classified += 1
-            info = classify(f)
-            if not info["interrupted"] or _headless(info) or not info["has_work"]:
-                continue
-            if session_live(_sid_of(f)) and not _terminal_kill(info):
-                continue
-            if not _terminal_kill(info) and _maybe_running(f, _registry_ok()):
-                continue  # registry silent + fresh transcript: may still be running
-            if picked_up_by(f, pdir):
-                continue
-            if best is None or mt > best[0] or (mt == best[0] and pdir < best[1]):
-                best = (mt, pdir, f, info)
-    if best is None:
-        return None
-    return (best[2], best[1], best[3])
+            cands.append((mt, pdir, f))
+    cands.sort(key=lambda t: (-t[0], t[1], t[2]))
+    for _mt, pdir, f in cands[:FOREIGN_GAP_SCAN_MAX_FILES]:
+        if time.monotonic() > deadline:
+            break
+        info = classify(f)
+        if not info["interrupted"] or _headless(info) or not info["has_work"]:
+            continue
+        if session_live(_sid_of(f)) and not _terminal_kill(info):
+            continue
+        if not _terminal_kill(info) and _maybe_running(f, _registry_ok()):
+            continue  # registry silent + fresh transcript: may still be running
+        if time.monotonic() > deadline:
+            break
+        if picked_up_by(f, pdir):
+            continue
+        return (f, pdir, info)
+    return None
 
 
 def _lineage_of_successor(sid):
