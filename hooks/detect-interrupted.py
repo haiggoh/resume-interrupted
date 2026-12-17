@@ -1020,31 +1020,77 @@ def _package_successor(root, tk_id):
     return None
 
 
-def _latest_package_for(root, source_sid):
-    """Newest non-superseded tk-* package whose manifest source.session_id matches
-    (mirrors free-agents fa_capture.latest_package_for_session)."""
-    best, best_key = None, -1.0
+_PKG_INDEX_CACHE = {}   # takeover root -> (fingerprint, {source_sid: (package, key)})
+
+
+def _package_fingerprint(root):
+    """(root mtime_ns, sorted ((tk-* name, package-dir mtime_ns), ...)): changes when a
+    package is added or removed (root dir) or when a file is CREATED inside a package
+    (its dir) — which is how SUPERSEDED / launch.json appear. shortcut: a file rewritten
+    IN PLACE inside an existing package changes neither; packages are write-once by
+    design, upgrade to per-file stats if that stops being true. Raises OSError."""
+    top = os.stat(root).st_mtime_ns
+    names = []
+    for name in os.listdir(root):
+        if name.startswith("tk-"):
+            try:
+                names.append((name, os.stat(os.path.join(root, name)).st_mtime_ns))
+            except OSError:
+                continue   # vanished between listdir and stat: not a package any more
+    return (top, tuple(sorted(names)))
+
+
+def _package_index(root):
+    """{source_sid: (package, key)} for the newest non-superseded tk-* package per source
+    session, built in ONE pass over root and cached per process by _package_fingerprint.
+    0.10.5 re-listed and re-read every package on every _latest_package_for call (profiled
+    56.3 s over 11 calls at load 28). Rules preserved exactly: a non-blank SUPERSEDED skips
+    the package; key = max(created_at, dir mtime) with -1.0 when created_at is unusable;
+    selection is strict `>` from -1.0 in os.listdir order, so ties keep the earlier entry."""
+    if not root:
+        return {}
+    try:
+        fp = _package_fingerprint(root)
+    except OSError:
+        return {}
+    hit = _PKG_INDEX_CACHE.get(root)
+    if hit is not None and hit[0] == fp:
+        return hit[1]
+    best = {}
     try:
         names = os.listdir(root)
     except OSError:
-        return None
+        return {}
     for name in names:
         if not name.startswith("tk-"):
             continue
         if (_pkg_read(root, name, "SUPERSEDED") or "").strip():
             continue
         m = _pkg_json(root, name, "manifest.json")
-        if not (isinstance(m, dict) and (m.get("source") or {}).get("session_id") == source_sid):
+        if not isinstance(m, dict):
             continue
+        sid = (m.get("source") or {}).get("session_id")
+        if not isinstance(sid, str):
+            continue   # callers look up by str session id; a non-str id can never match
         ts = _parse_iso_utc(m.get("created_at") or "")
         key = ts.timestamp() if ts is not None else -1.0
         try:
             key = max(key, os.path.getmtime(os.path.join(root, name)))
         except OSError:
             pass
-        if key > best_key:
-            best, best_key = name, key
+        cur = best.get(sid)
+        if key > (cur[1] if cur is not None else -1.0):
+            best[sid] = (name, key)
+    _PKG_INDEX_CACHE[root] = (fp, best)
     return best
+
+
+def _latest_package_for(root, source_sid):
+    """Newest non-superseded tk-* package whose manifest source.session_id matches
+    (mirrors free-agents fa_capture.latest_package_for_session). Answered from
+    _package_index — see there for the rules and the cache."""
+    hit = _package_index(root).get(source_sid)
+    return hit[0] if hit is not None else None
 
 
 def _source_active_after(path, floor_dt):
