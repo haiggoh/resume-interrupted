@@ -3453,6 +3453,47 @@ check(_t11_got == _t11_want == "tk-o-z",
       "T11-order: equal keys -> the earlier os.listdir entry wins (reverse-listed root: got %r, ref %r, want 'tk-o-z')"
       % (_t11_got, _t11_want))
 
+# (T11-negkey) the -1.0 key: created_at unusable AND the dir mtime unreadable -> key -1.0, and
+# `key > -1.0` is strict, so such a package is never returned (a usable created_at still is).
+# Reachable only when os.path.getmtime raises, so it is forced here (restored in a finally).
+_t11_rootN = tempfile.mkdtemp()
+_t11_mk(_t11_rootN, "tk-n1", "sid-n", "garbage")                 # created_at unusable
+_t11_mk(_t11_rootN, "tk-n2", "sid-m", "2030-07-01T00:00:00Z")    # created_at usable
+_t11_real_getmtime = os.path.getmtime
+
+
+def _t11_no_mtime(p):
+    raise OSError("T11-negkey: mtime unavailable")
+
+
+os.path.getmtime = _t11_no_mtime
+try:
+    _t11_nk = (detect._latest_package_for(_t11_rootN, "sid-n"), _t11_ref(_t11_rootN, "sid-n"),
+               detect._latest_package_for(_t11_rootN, "sid-m"), _t11_ref(_t11_rootN, "sid-m"))
+finally:
+    os.path.getmtime = _t11_real_getmtime
+check(_t11_nk == (None, None, "tk-n2", "tk-n2"),
+      "T11-negkey: unusable created_at + unreadable mtime -> key -1.0 -> never returned; usable created_at still is (%r)"
+      % (_t11_nk,))
+
+# (T11-nonstr) a manifest whose session_id is not a string (list / dict / int / bool / null) must
+# neither match a str lookup nor raise: an unhashable id would crash a dict-keyed index.
+_t11_rootS = tempfile.mkdtemp()
+for _i, _v in enumerate(([1, 2], {"a": 1}, 12345, True, None)):
+    _t11_p = os.path.join(_t11_rootS, "tk-s%d" % _i)
+    os.makedirs(_t11_p)
+    with open(os.path.join(_t11_p, "manifest.json"), "w") as _fh:
+        json.dump({"source": {"session_id": _v}, "created_at": "2030-08-01T00:00:00Z"}, _fh)
+_t11_mk(_t11_rootS, "tk-s9", "sid-s", "2030-08-02T00:00:00Z")
+try:
+    _t11_ok = (detect._latest_package_for(_t11_rootS, "sid-s") == "tk-s9"
+               and detect._latest_package_for(_t11_rootS, "12345") is None
+               and _t11_ref(_t11_rootS, "12345") is None)
+except Exception as _e:
+    _t11_ok = "raised %r" % (_e,)
+check(_t11_ok is True,
+      "T11-nonstr: non-string session_id in a manifest neither matches a str lookup nor raises (%s)" % (_t11_ok,))
+
 # (T11-through-callers) the same bound through the REAL callers (default wiring)
 _t11_jr = _tk_root_with_journal("rootT11", [])
 for _i in range(_T11_M):
