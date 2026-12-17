@@ -3299,5 +3299,159 @@ finally:
         else:
             os.environ[k] = v
 
+# --- T11 (0.10.6): _latest_package_for is answered from a fingerprinted per-process index ---
+# Profiled 2026-12-16: 56.3 s over 11 calls (5.1 s/call at load 28) — every call re-listed all
+# tk-* packages and re-read SUPERSEDED + manifest.json of each. The answer must not change.
+print("\n== T11: _latest_package_for index (0.10.6) ==")
+_T11_SAVE = os.environ.get("FA_TAKEOVER_DIR")
+
+
+def _t11_mk(root, name, sid, created_at="2030-01-01T00:00:00Z", superseded=None,
+            manifest_raw=None, mtime=None):
+    p = os.path.join(root, name)
+    os.makedirs(p)
+    if manifest_raw is not None:
+        with open(os.path.join(p, "manifest.json"), "w") as fh:
+            fh.write(manifest_raw)
+    elif sid is not None:
+        m = {"source": {"session_id": sid}}
+        if created_at is not None:
+            m["created_at"] = created_at
+        with open(os.path.join(p, "manifest.json"), "w") as fh:
+            json.dump(m, fh)
+    if superseded is not None:
+        with open(os.path.join(p, "SUPERSEDED"), "w") as fh:
+            fh.write(superseded)
+    if mtime is not None:
+        os.utime(p, (mtime, mtime))
+    return p
+
+
+def _t11_ref(root, source_sid):
+    """Verbatim copy of 0.10.5's _latest_package_for: the behaviour the index must preserve."""
+    best, best_key = None, -1.0
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return None
+    for name in names:
+        if not name.startswith("tk-"):
+            continue
+        if (detect._pkg_read(root, name, "SUPERSEDED") or "").strip():
+            continue
+        m = detect._pkg_json(root, name, "manifest.json")
+        if not (isinstance(m, dict) and (m.get("source") or {}).get("session_id") == source_sid):
+            continue
+        ts = detect._parse_iso_utc(m.get("created_at") or "")
+        key = ts.timestamp() if ts is not None else -1.0
+        try:
+            key = max(key, os.path.getmtime(os.path.join(root, name)))
+        except OSError:
+            pass
+        if key > best_key:
+            best, best_key = name, key
+    return best
+
+
+def _t11_counting_reads(fn):
+    """Run fn() with detect._pkg_read counted; returns the number of reads."""
+    n = [0]
+    real = detect._pkg_read
+
+    def counting(root_, tk, name):
+        n[0] += 1
+        return real(root_, tk, name)
+    detect.__dict__["_pkg_read"] = counting
+    try:
+        fn()
+    finally:
+        detect.__dict__["_pkg_read"] = real
+    return n[0]
+
+
+# (T11-diff) the index answers exactly what the old per-call scan answered
+_t11_t0 = time.time() - 3600
+_t11_root = tempfile.mkdtemp()
+_t11_mk(_t11_root, "tk-a1", "sid-a", "2030-01-01T00:00:00Z", mtime=_t11_t0)
+_t11_mk(_t11_root, "tk-a2", "sid-a", "2030-01-02T00:00:00Z", mtime=_t11_t0)
+_t11_mk(_t11_root, "tk-b1", "sid-b", "2030-01-01T00:00:00Z", mtime=_t11_t0)
+_t11_mk(_t11_root, "tk-b2", "sid-b", "2030-01-02T00:00:00Z", superseded="tk-b3", mtime=_t11_t0)
+_t11_mk(_t11_root, "tk-c1", "sid-c", "2030-01-01T00:00:00Z", superseded="  \n", mtime=_t11_t0)
+_t11_mk(_t11_root, "tk-d1", None, mtime=_t11_t0)                       # no manifest at all
+_t11_mk(_t11_root, "tk-e1", "sid-e", manifest_raw="not json{", mtime=_t11_t0)
+_t11_mk(_t11_root, "tk-f1", "sid-f", "garbage", mtime=_t11_t0 + 5)     # key falls to dir mtime
+_t11_mk(_t11_root, "tk-f2", "sid-f", "garbage", mtime=_t11_t0 + 9)
+for _i in range(12):                                                   # equal keys: listdir order decides
+    _t11_mk(_t11_root, "tk-g%02d" % _i, "sid-g", "2030-01-05T00:00:00Z", mtime=_t11_t0)
+_t11_mk(_t11_root, "other-x", "sid-a", "2031-01-01T00:00:00Z", mtime=_t11_t0)   # not a tk-* dir
+_t11_bad = []
+for _sid in ("sid-a", "sid-b", "sid-c", "sid-d", "sid-e", "sid-f", "sid-g", "sid-absent"):
+    _got, _want = detect._latest_package_for(_t11_root, _sid), _t11_ref(_t11_root, _sid)
+    if _got != _want:
+        _t11_bad.append((_sid, _got, _want))
+check(not _t11_bad, "T11-diff: index == the 0.10.5 scan for 8 source sessions (%s)" % (_t11_bad or "all equal"))
+check(detect._latest_package_for(_t11_root, "sid-a") == "tk-a2"
+      and detect._latest_package_for(_t11_root, "sid-b") == "tk-b1"
+      and detect._latest_package_for(_t11_root, "sid-c") == "tk-c1"
+      and detect._latest_package_for(_t11_root, "sid-f") == "tk-f2",
+      "T11-diff: the pinned answers (newest wins; SUPERSEDED skipped; blank SUPERSEDED is not a marker; mtime key)")
+check(detect._latest_package_for(_t11_root, "sid-d") is None
+      and detect._latest_package_for(_t11_root, "sid-e") is None
+      and detect._latest_package_for(os.path.join(_t11_root, "no-such-root"), "sid-a") is None,
+      "T11-diff: no manifest / garbage manifest / missing root -> None, never raises")
+
+# (T11-reads) N source sessions x M packages: manifest reads bounded by M, not N x M
+_T11_M, _T11_N = 120, 15
+_t11_root2 = tempfile.mkdtemp()
+for _i in range(_T11_M):
+    _t11_mk(_t11_root2, "tk-r%03d" % _i, "sid-r%d" % (_i % _T11_N), "2030-02-%02dT00:00:00Z" % (1 + _i % 28))
+_t11_n = _t11_counting_reads(
+    lambda: [detect._latest_package_for(_t11_root2, "sid-r%d" % _s) for _s in range(_T11_N)])
+check(_t11_n <= 2 * _T11_M + 10,
+      "T11-reads: %d source sessions x %d packages -> %d package-file reads (bound %d; 0.10.5 did ~%d)"
+      % (_T11_N, _T11_M, _t11_n, 2 * _T11_M + 10, _T11_N * 2 * _T11_M))
+
+# (T11-add) a package created after the first call is seen by the next call
+_t11_root3 = tempfile.mkdtemp()
+_t11_mk(_t11_root3, "tk-x1", "sid-x", "2030-03-01T00:00:00Z")
+_t11_first = detect._latest_package_for(_t11_root3, "sid-x")
+_t11_mk(_t11_root3, "tk-x2", "sid-x", "2030-03-02T00:00:00Z")
+check(_t11_first == "tk-x1" and detect._latest_package_for(_t11_root3, "sid-x") == "tk-x2",
+      "T11-add: a package added after the first call is returned by the next call (regression guard)")
+
+# (T11-supersede) SUPERSEDED written into an EXISTING package after the first call: the root
+# dir's mtime does not change, the package dir's does — the fingerprint must notice
+_t11_root4 = tempfile.mkdtemp()
+_t11_mk(_t11_root4, "tk-y1", "sid-y", "2030-04-01T00:00:00Z")
+_t11_y2 = _t11_mk(_t11_root4, "tk-y2", "sid-y", "2030-04-02T00:00:00Z")
+_t11_first = detect._latest_package_for(_t11_root4, "sid-y")
+with open(os.path.join(_t11_y2, "SUPERSEDED"), "w") as _fh:
+    _fh.write("tk-y3")
+check(_t11_first == "tk-y2" and detect._latest_package_for(_t11_root4, "sid-y") == "tk-y1",
+      "T11-supersede: SUPERSEDED written into an existing package is honoured by the next call (regression guard)")
+
+# (T11-through-callers) the same bound through the REAL callers (default wiring)
+_t11_jr = _tk_root_with_journal("rootT11", [])
+for _i in range(_T11_M):
+    _t11_mk(_t11_jr, "tk-c%03d" % _i, "src-t11-%d" % (_i % _T11_N), "2030-05-%02dT00:00:00Z" % (1 + _i % 28))
+_t11_d = proj_with([("src-t11-%d.jsonl" % _i, KILL_TS, OLD_MT) for _i in range(_T11_N)])
+
+
+def _t11_callers():
+    for _i in range(_T11_N):
+        _p = os.path.join(_t11_d, "src-t11-%d.jsonl" % _i)
+        detect._takeover_outcome_uncached(_p, _t11_d, REG)
+        detect._resolve_takeover(_p, os.path.join(_t11_jr, "lineage"), "src-t11-%d" % _i)
+
+
+_t11_n = _t11_counting_reads(_t11_callers)
+check(_t11_n <= 2 * _T11_M + 8 * _T11_N + 10,
+      "T11-through-callers: _takeover_outcome_uncached + _resolve_takeover over %d sources x %d packages -> %d reads (bound %d)"
+      % (_T11_N, _T11_M, _t11_n, 2 * _T11_M + 8 * _T11_N + 10))
+if _T11_SAVE is None:
+    os.environ.pop("FA_TAKEOVER_DIR", None)
+else:
+    os.environ["FA_TAKEOVER_DIR"] = _T11_SAVE
+
 print("\n%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)
