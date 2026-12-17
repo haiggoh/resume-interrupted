@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.10.6] — 2026-12-17 — takeover package lookups answered from an index
+
+- `_latest_package_for` (the takeover-package lookup behind `takeover_outcome`) no longer
+  re-lists every `tk-*` package and re-reads each one's `SUPERSEDED` and `manifest.json` on
+  every call. It is answered from a per-process index built in one pass over the takeovers
+  root and rebuilt only when a fingerprint (root mtime + every package directory's mtime)
+  changes. Answers are unchanged: a differential test compares it with a verbatim copy of
+  the 0.10.5 scan (newest wins, non-blank `SUPERSEDED` skips, `max(created_at, dir mtime)`
+  key, strict `>` so equal keys keep the earlier `os.listdir` entry, unusable `created_at`
+  plus unreadable mtime = never returned, non-string `session_id` never matches or raises).
+- Measured on the live corpus, 10 calls, alternating old/new, load 12-15: 0.77 s → 0.11 s
+  and 7.41 s → 0.26 s in `_latest_package_for`; whole-hook wall 3.24 s / 8.62 s → 2.60 s /
+  3.30 s. (0.10.5 profiled 5.1 s per call at load 28 on 2026-12-16.) NOT addressed, and now
+  the larger share: `_find_continuation_by_uuid` (~1.1 s over 13 calls) and ~2.4 s of CPU
+  parsing transcripts, so the 3 s whole-hook goal is borderline, not guaranteed.
+- Limit: the fingerprint sees a package added or removed and a file CREATED inside a
+  package (`SUPERSEDED`, `launch.json`); a file rewritten in place inside an existing
+  package is not detected (packages are write-once by design).
+- Test-only: the v0.6.0 batch-F liveness fixtures registered `startedAt` as a wall-clock
+  "now" captured mid-suite, which the hook only accepts within 120 s of the process start
+  `ps` reports, so the suite failed 5 checks whenever it reached them late (449 passed / 5
+  failed at load 24-43 on 2026-12-17). They now use the ps-visible start (464 passed / 0
+  failed).
+
 ## [0.10.5] — 2026-12-16 — bounded cross-project scan
 
 - The hook-path cross-project scan (the "interrupted and unowned" line) is bounded by a
