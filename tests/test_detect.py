@@ -3430,6 +3430,29 @@ with open(os.path.join(_t11_y2, "SUPERSEDED"), "w") as _fh:
 check(_t11_first == "tk-y2" and detect._latest_package_for(_t11_root4, "sid-y") == "tk-y1",
       "T11-supersede: SUPERSEDED written into an existing package is honoured by the next call (regression guard)")
 
+# (T11-order) equal keys: the EARLIER os.listdir entry wins, whatever order the filesystem
+# returns. os.listdir is forced to reverse-sorted order so the check does not depend on the
+# machine (APFS order is hash-based; on a sorted filesystem `sorted()` would be equivalent) —
+# found by mutation m4 (sorted instead of listdir order) staying green on the 12-package tie.
+_t11_rootO = tempfile.mkdtemp()
+for _n in ("tk-o-a", "tk-o-m", "tk-o-z"):
+    _t11_mk(_t11_rootO, _n, "sid-o", "2030-06-01T00:00:00Z", mtime=_t11_t0)
+_t11_real_listdir = os.listdir
+
+
+def _t11_rev_listdir(p=".", *a, **k):
+    return sorted(_t11_real_listdir(p, *a, **k), reverse=True)
+
+
+os.listdir = _t11_rev_listdir
+try:
+    _t11_got, _t11_want = detect._latest_package_for(_t11_rootO, "sid-o"), _t11_ref(_t11_rootO, "sid-o")
+finally:
+    os.listdir = _t11_real_listdir
+check(_t11_got == _t11_want == "tk-o-z",
+      "T11-order: equal keys -> the earlier os.listdir entry wins (reverse-listed root: got %r, ref %r, want 'tk-o-z')"
+      % (_t11_got, _t11_want))
+
 # (T11-through-callers) the same bound through the REAL callers (default wiring)
 _t11_jr = _tk_root_with_journal("rootT11", [])
 for _i in range(_T11_M):
