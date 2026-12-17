@@ -871,7 +871,29 @@ print("\n== v0.6.0 (batch F): liveness — a LIVE session is never a resume cand
 REG = tempfile.mkdtemp()
 os.environ["RESUME_INTERRUPTED_SESSIONS_DIR"] = REG
 MY_PID = os.getpid()
-NOW_MS = time.time() * 1000
+
+
+def _ps_visible_start_ms(pid):
+    """This process's start as `ps -o etime=` shows it (epoch ms). The hook accepts a live
+    registry entry only when startedAt is within START_MATCH_TOLERANCE_MS (120 s) of that,
+    so a fixture registered with a wall-clock 'now' drifts out of tolerance on a slow run
+    (measured 2026-12-17: 449 passed / 5 failed in 305 s at load 24-43)."""
+    try:
+        out = subprocess.run(["ps", "-o", "etime=", "-p", str(pid)],
+                             capture_output=True, text=True, timeout=5).stdout.strip()
+        days, rest = 0, out
+        if "-" in out:
+            d_, rest = out.split("-", 1)
+            days = int(d_)
+        parts = [int(x) for x in rest.split(":")]
+        while len(parts) < 3:
+            parts.insert(0, 0)
+        return (time.time() - (days * 86400 + parts[-3] * 3600 + parts[-2] * 60 + parts[-1])) * 1000
+    except Exception:
+        return time.time() * 1000
+
+
+NOW_MS = _ps_visible_start_ms(MY_PID)   # every MY_PID live fixture below uses this
 
 
 def reg_entry(name, rec):
@@ -927,7 +949,7 @@ print("== v0.6.0: live sessions are excluded from the listing and the recommenda
 # a kill fixture and no longer belongs here.)
 LIVE_WORK = [U("build the thing"), A("starting"), U("one more step?"), LP("one more step?")]
 d = proj_with([("work.jsonl", LIVE_WORK, NOW - 3 * HOUR)])
-reg_entry("other.json", {"pid": MY_PID, "sessionId": "work", "startedAt": time.time() * 1000})
+reg_entry("other.json", {"pid": MY_PID, "sessionId": "work", "startedAt": NOW_MS})
 out, err, rc = launch(["list", "--dir", d])
 check("stalled" not in out, "a LIVE work session (ambiguous tail) is not listed as interrupted")
 out, _, _ = launch(["recommended", "--dir", d])
@@ -1026,7 +1048,7 @@ check(detect.queued_prompts([U("hi"), A("hi"), U("bye"), A("cya")]) == [],
       "clean session: queue-record harvest adds nothing")
 
 print("== v0.6.0: mutation — each new mechanism is what fires ==")
-reg_entry("other.json", {"pid": MY_PID, "sessionId": "work", "startedAt": time.time() * 1000})
+reg_entry("other.json", {"pid": MY_PID, "sessionId": "work", "startedAt": NOW_MS})
 d = proj_with([("work.jsonl", WORK, NOW - 3 * HOUR)])
 real_live = detect.session_live
 try:
