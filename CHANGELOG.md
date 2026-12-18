@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.10.7] — 2026-12-18 — prune-temp: quarantine-then-purge corpus cleanup
+
+- New CLI: `interrupted prune-temp` — the throwaway-corpus cleanup. Dry run by
+  default (candidate table + totals; changes nothing). Age is
+  `max(dir mtime, newest file mtime)` read over the WHOLE tree (`subagents/`
+  included), so a live session appending to an old transcript is never a
+  candidate. Hard floor 7 days (refused below it), default 14. `--apply`
+  writes the manifest first, then renames candidates into
+  `<state dir>/quarantine` — same-volume only (`st_dev` checked before
+  anything moves), never inside the projects root, one held batch at a time,
+  with a stats re-check immediately before each move. `--purge` deletes only
+  manifest-named entries unchanged since the move (vanished → skipped with a
+  warning; changed → kept and still listed); entry names are normalised so an
+  entry can never target the quarantine root; when nothing moved the manifest
+  is removed, so the next `--apply` is never blocked. The hook path is
+  unchanged and still never writes.
+- Hardened after the M2 QC dispatch (Gemini 3.8 Flash): `os.walk(onerror=raise)`
+  so an unreadable subtree keeps its dir OUT of the candidates instead of
+  silently looking stale (data-loss path); manifest writes are atomic
+  (`_write_manifest`); purge's empty-root guard. Suite 496 checks, 0 failed;
+  23-mutant battery all RED on their targeted checks.
+- Real-state receipt (worktree hook, live corpus, 3 runs): whole-hook CPU
+  4.2–4.4 s per run. The wall figures are NOT usable as a comparison — the
+  machine ran at load 35–53 (20 users) for all three runs (3.0–6.6 min wall
+  against 4.3 s of CPU, i.e. I/O starvation). 0.10.6's receipt was 2.60 s wall
+  at load 12–15; part of the difference is the corpus itself (~855 throwaway
+  dirs/day). The ≤ 3 s wall goal therefore stays load-dependent and unproven
+  at quiet load — a low-load re-measure is queued as the follow-up.
+- Limit: the suite's `T7b-newest-first` check (the foreign-gap scan budget,
+  default 2.0 s, fail-open on expiry) can fail under extreme machine load —
+  observed once at load 47.8, green at load ~10. Tracked as waypoint
+  `resume-interrupted-t7b-suite`.
+
 ## [0.10.6] — 2026-12-17 — takeover package lookups answered from an index
 
 - `_latest_package_for` (the takeover-package lookup behind `takeover_outcome`) no longer

@@ -17,8 +17,9 @@ Two modes:
       prints just the one pick. --project does Claude Code's transcript-directory
       encoding for you; --dir takes an already-encoded directory. --limit/--page/
       --max-chars page the output by item count AND character budget; --json is the
-      complete, never-paginated contract. Read-only except `mark-picked-up` (the one
-      writable path: the picked-up marks file).
+      complete, never-paginated contract. Read-only except `mark-picked-up` (the
+      picked-up marks file) and `prune-temp --apply/--purge` (throwaway temp project dirs,
+      quarantined first). The SessionStart hook path never writes.
 
       The split between the two modes is exactly "does argv carry anything": the hook
       is invoked with NO arguments, so an empty argv always stays hook mode. That is
@@ -90,7 +91,7 @@ unrecoverable by design; there is nothing for this script's logic to detect or r
 is a Claude Code platform behaviour, not a bug in this detector.
 """
 
-import sys, os, json, glob, re, time, datetime, subprocess
+import sys, os, json, glob, re, time, datetime, subprocess, shutil
 
 ERROR_SIGNATURES = ("Budget has been exceeded", "API Error: Request rejected", "usage limit reached")
 
@@ -1859,6 +1860,152 @@ def _cli_mark_picked_up(old_sid, new_sid):
     return 0
 
 
+PRUNE_FLOOR_DAYS = 7
+PRUNE_DEFAULT_DAYS = 14
+_QUARANTINE_MANIFEST = "quarantine-manifest.json"
+
+
+def _raise_oserror(e):
+    raise e
+
+
+def _write_manifest(qman, data):
+    with open(qman + ".tmp", "w") as fh:
+        json.dump(data, fh, indent=1)
+    os.replace(qman + ".tmp", qman)
+
+
+def _tree_stats(p):
+    """(newest_file_mtime, newest_dir_mtime, files, bytes) over the WHOLE tree: a write
+    into subagents/ bumps neither the top dir nor any top-level file. lstat, no symlinks."""
+    newest_f = 0.0
+    newest_d = os.lstat(p).st_mtime
+    files = nbytes = 0
+    for dp, dns, fns in os.walk(p, onerror=_raise_oserror):  # unreadable subtree -> OSError -> kept
+        for n in dns:
+            newest_d = max(newest_d, os.lstat(os.path.join(dp, n)).st_mtime)
+        for n in fns:
+            st = os.lstat(os.path.join(dp, n))
+            newest_f = max(newest_f, st.st_mtime)
+            files += 1
+            nbytes += st.st_size
+    return newest_f, newest_d, files, nbytes
+
+
+def select_stale_temp_projects(root, now, min_age_d, prefixes):
+    """Temp-prefix project dirs whose newest mtime anywhere in the tree (dirs and files)
+    is older than min_age_d days, sorted by path. Unreadable dirs are skipped (kept)."""
+    out = []
+    cutoff = now - min_age_d * 86400.0
+    for name in sorted(os.listdir(root)):
+        p = os.path.join(root, name)
+        if not name.startswith(prefixes) or os.path.islink(p) or not os.path.isdir(p):
+            continue
+        try:
+            newest_f, newest_d, files, nbytes = _tree_stats(p)
+        except OSError:
+            continue
+        newest = max(newest_f, newest_d)
+        if newest < cutoff:
+            out.append({"dir": p, "dir_mtime": os.lstat(p).st_mtime, "newest_file_mtime": newest_f,
+                        "age_days": (now - newest) / 86400.0, "files": files, "bytes": nbytes})
+    return out
+
+
+def _cli_prune_temp(opts):
+    """'interrupted prune-temp [--older-than N] [--apply | --purge]' — dry run by default."""
+    root = _projects_root()
+    if not os.path.isdir(root):
+        raise _CliError("projects root %s is not a directory" % root)
+    state, err = _state_dir(create=opts["apply"])
+    if err or not state:
+        raise _CliError(err or "no state dir")
+    qdir = os.path.join(state, "quarantine")
+    qman = os.path.join(qdir, _QUARANTINE_MANIFEST)
+    if opts["purge"]:
+        return _prune_purge(qdir, qman)
+    if opts["apply"] and os.path.exists(qman):
+        raise _CliError("a quarantine is already held at %s — run `interrupted prune-temp --purge` "
+                        "(or restore it by hand) before quarantining another batch" % qdir)
+    now = time.time()
+    cands = select_stale_temp_projects(root, now, opts["older_than"], _FOREIGN_TEMP_PREFIXES)
+    for c in cands:
+        print("%6.1f d  %6d files  %12d bytes  %s" % (c["age_days"], c["files"], c["bytes"], os.path.basename(c["dir"])))
+    total_f = sum(c["files"] for c in cands)
+    total_b = sum(c["bytes"] for c in cands)
+    print("%d dirs, %d files, %d bytes older than %d days under %s"
+          % (len(cands), total_f, total_b, opts["older_than"], root))
+    if not opts["apply"]:
+        print("Dry run: nothing changed. --apply moves these to %s (reversible)." % qdir)
+        return 0
+    if not cands:
+        return 0
+    os.makedirs(qdir, mode=0o700, exist_ok=True)
+    if os.stat(qdir).st_dev != os.stat(root).st_dev:
+        raise _CliError("the quarantine %s is on another volume than %s: a move would be a copy, "
+                        "not a reversible rename. Point RESUME_INTERRUPTED_STATE_DIR at a dir on "
+                        "the same volume" % (qdir, root))
+    head = {"created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "projects_root": root, "older_than_days": opts["older_than"]}
+    _write_manifest(qman, dict(head, dirs=cands))  # first: a crash mid-move leaves nothing unnamed
+    cutoff = now - opts["older_than"] * 86400.0
+    moved = []
+    for c in cands:
+        dest = os.path.join(qdir, os.path.basename(c["dir"]))
+        try:
+            if os.path.exists(dest):
+                raise OSError("already in the quarantine")
+            newest_f, newest_d, _, _ = _tree_stats(c["dir"])
+            if max(newest_f, newest_d) >= cutoff:
+                raise OSError("written to since the scan")
+            os.rename(c["dir"], dest)  # same volume: a rename, fully reversible
+            moved.append(c)
+        except OSError as e:
+            sys.stderr.write("interrupted: could not quarantine %s: %s\n" % (c["dir"], e))
+    if moved:
+        _write_manifest(qman, dict(head, dirs=moved))  # names exactly what is in the quarantine
+    else:
+        os.remove(qman)  # nothing held: never leave a manifest that blocks the next --apply
+    print("Quarantined %d of %d dirs in %s (manifest: %s). Nothing deleted; "
+          "`interrupted prune-temp --purge` deletes them." % (len(moved), len(cands), qdir, qman))
+    return 0 if len(moved) == len(cands) else 1
+
+
+def _prune_purge(qdir, qman):
+    """Delete ONLY quarantine/<basename> for each manifest entry whose tree still matches
+    the manifest (newest file mtime + file count); vanished or changed entries are skipped."""
+    try:
+        with open(qman) as fh:
+            entries = json.load(fh)["dirs"]
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise _CliError("no readable quarantine manifest at %s (%s)" % (qman, e)) from None
+    purged = 0
+    kept = []
+    for e in entries:
+        name = os.path.basename(os.path.normpath(str(e.get("dir", ""))))  # never a path from the manifest
+        p = None if name in ("", ".", "..", _QUARANTINE_MANIFEST) else os.path.join(qdir, name)
+        try:
+            if p is None:
+                raise OSError("%r is not a quarantined dir name" % (e.get("dir"),))
+            if os.path.islink(p) or not os.path.isdir(p):
+                raise OSError("vanished from the quarantine")
+            newest_f, _, files, _ = _tree_stats(p)
+            if newest_f != e.get("newest_file_mtime") or files != e.get("files"):
+                raise OSError("changed since it was quarantined")
+            shutil.rmtree(p)
+            purged += 1
+        except OSError as err:
+            if p and os.path.isdir(p):
+                kept.append(e)  # still quarantined: stays in the manifest, never orphaned
+            sys.stderr.write("interrupted: skipped %s: %s\n" % (name or e.get("dir"), err))
+    if kept:
+        _write_manifest(qman, {"dirs": kept})
+    else:
+        os.remove(qman)
+    print("Purged %d dirs from %s; %d still held." % (purged, qdir, len(kept)))
+    return 0
+
+
 def _cli(argv):
     """The public `interrupted` command."""
     try:
@@ -1881,6 +2028,13 @@ def _cli(argv):
     if opts["cmd"] == "mark-picked-up":
         try:
             return _cli_mark_picked_up(opts.get("target"), opts.get("by"))
+        except _CliError as e:
+            sys.stderr.write("interrupted: %s\n" % e)
+            return 2
+
+    if opts["cmd"] == "prune-temp":
+        try:
+            return _cli_prune_temp(opts)
         except _CliError as e:
             sys.stderr.write("interrupted: %s\n" % e)
             return 2
@@ -2030,15 +2184,17 @@ def _parse_cli(argv):
             "max_chars": CLI_MAX_CHARS_DEFAULT, "json": False, "all": False,
             "all_projects": False, "include_picked_up": False,
             "target": None, "records": TAIL_RECORDS_DEFAULT, "chars": TAIL_CHARS_DEFAULT,
-            "no_audit": False, "include_headless": False}
+            "no_audit": False, "include_headless": False,
+            "older_than": PRUNE_DEFAULT_DAYS, "apply": False, "purge": False}
     # The subcommand may sit anywhere, not only first: `interrupted --project P tail ID`
     # failed with "unknown argument tail" (2026-11-18) because the skill teaches options
     # first. A valued option consumes its value below, so `--project tail` is never misread.
-    subcommands = ("list", "recommended", "tail", "help", "mark-picked-up")
+    subcommands = ("list", "recommended", "tail", "help", "mark-picked-up", "prune-temp")
     valued = {"--project": "project", "--dir": "dir", "--limit": "limit",
               "--page": "page", "--max-chars": "max_chars",
-              "--records": "records", "--chars": "chars", "--by": "by", "--record": "record"}
-    floors = {"page": 1, "records": 1, "chars": 20}
+              "--records": "records", "--chars": "chars", "--by": "by", "--record": "record",
+              "--older-than": "older_than"}
+    floors = {"page": 1, "records": 1, "chars": 20, "older_than": PRUNE_FLOOR_DAYS}
     while args:
         a = args.pop(0)
         if a in valued:
@@ -2046,7 +2202,7 @@ def _parse_cli(argv):
             if not args:
                 raise _CliError("%s needs a value" % a)
             v = args.pop(0)
-            if key in ("limit", "page", "max_chars", "records", "chars"):
+            if key in ("limit", "page", "max_chars", "records", "chars", "older_than"):
                 try:
                     v = int(v)
                 except ValueError:
@@ -2055,6 +2211,8 @@ def _parse_cli(argv):
                 if v < floor:
                     raise _CliError("%s must be %d or more" % (a, floor))
             opts[key] = v
+        elif a in ("--apply", "--purge"):
+            opts[a[2:]] = True
         elif a == "--no-audit":
             opts["no_audit"] = True
         elif a == "--full":
@@ -2086,6 +2244,10 @@ def _parse_cli(argv):
         raise _CliError("--all-projects scans every project folder; --project/--dir pick ONE")
     if opts["cmd"] is None:
         opts["cmd"] = "list"
+    if (opts["apply"] or opts["purge"]) and opts["cmd"] != "prune-temp":
+        raise _CliError("--apply/--purge belong to prune-temp")
+    if opts["apply"] and opts["purge"]:
+        raise _CliError("prune-temp takes --apply OR --purge, not both")
     return opts
 
 
@@ -2656,6 +2818,15 @@ Usage:
                                      OLD in the current session. Writes ONLY the picked-up
                                      marks file; every other path stays read-only. A marked
                                      session is no longer offered anywhere.
+  interrupted prune-temp [--older-than N] [--apply | --purge]
+                                     throwaway temp project dirs (-tmp-, -private-tmp-,
+                                     -var-folders-, -private-var-folders-) whose newest
+                                     write ANYWHERE in the tree is older than N days
+                                     (default %d, floor %d). Default: dry run, changes
+                                     nothing. --apply moves them to <state dir>/quarantine
+                                     (a same-volume rename; one batch at a time).
+                                     --purge deletes only what the quarantine manifest
+                                     names and that is unchanged since; the rest is kept.
 
 Options and the subcommand may come in any order:
   `interrupted --project P tail ID` == `interrupted tail ID --project P`.
@@ -2720,9 +2891,10 @@ Environment:
                                        --all-projects recency window in seconds (default
                                        1209600 = 14 days; 0 disables). Invalid is an error.
 
-Read-only except `mark-picked-up`: no transcript and no recovery state is ever
-modified; the picked-up marks file is the one thing it writes.
-""" % (TAIL_RECORDS_DEFAULT, TAIL_CHARS_DEFAULT, CLI_MAX_CHARS_DEFAULT)
+Read-only except `mark-picked-up` and `prune-temp --apply/--purge`: no recovery state
+is ever modified; the picked-up marks file and the throwaway temp project dirs are the
+only things it writes.
+""" % (PRUNE_DEFAULT_DAYS, PRUNE_FLOOR_DAYS, TAIL_RECORDS_DEFAULT, TAIL_CHARS_DEFAULT, CLI_MAX_CHARS_DEFAULT)
 
 
 # Room set aside for the two pagination-footer lines, so adding them can never be
