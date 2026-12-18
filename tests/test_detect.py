@@ -3540,8 +3540,8 @@ def _t12_put(root, name, files, dir_age_d, sub_ages=None):
         with open(fp, "w") as fh:
             fh.write("y" * 50)
         os.utime(fp, (_T12_NOW - age_d * _T12_D,) * 2)
-        os.utime(os.path.dirname(fp), (_T12_NOW - dir_age_d * _T12_D,) * 2)
-    os.utime(p, (_T12_NOW - dir_age_d * _T12_D,) * 2)
+    for dp, _dns, _fns in os.walk(p, topdown=False):
+        os.utime(dp, (_T12_NOW - dir_age_d * _T12_D,) * 2)
     return p
 
 
@@ -3554,6 +3554,16 @@ def _t12_fixture():
     _t12_put(root, "-Users-me-proj", {"s.jsonl": 40}, 40)             # non-temp, old
     _t12_put(root, "-tmp-sub", {"s.jsonl": 20}, 20, {"subagents/x.jsonl": 1 / 24.0})  # subagent fresh
     _t12_put(root, "-tmp-young", {"s.jsonl": 3}, 3)                   # too young
+    _t12_put(root, "-tmp-freshdir", {"s.jsonl": 20}, 1 / 24.0)        # stale files, dir touched 1 h ago
+    _t12_put(root, "-tmp-deep", {"s.jsonl": 20}, 20, {"a/b/c.jsonl": 1 / 24.0})  # fresh file at depth 2
+    p = _t12_put(root, "-tmp-subdironly", {"s.jsonl": 20}, 20, {"subagents/gone.jsonl": 20})
+    os.remove(os.path.join(p, "subagents", "gone.jsonl"))             # a delete bumps ONLY subagents/
+    os.utime(os.path.join(p, "subagents"), (_T12_NOW - 3600,) * 2)
+    p = _t12_put(root, "-tmp-unreadable", {"s.jsonl": 20}, 20, {"locked/x.jsonl": 1 / 24.0})
+    os.chmod(os.path.join(p, "locked"), 0)                            # its fresh file is unlistable
+    tgt = _t12_put(tempfile.mkdtemp(), "-tmp-target", {"s.jsonl": 30}, 30)
+    os.symlink(tgt, os.path.join(root, "-tmp-link"))                  # an old dir, reached by symlink
+    os.utime(os.path.join(root, "-tmp-link"), (_T12_NOW - 30 * _T12_D,) * 2, follow_symlinks=False)  # link itself old too
     return root
 
 
@@ -3588,6 +3598,20 @@ check(isinstance(_t12_names, list) and "-tmp-sub" not in _t12_names,
       "T12-subagent-fresh: a fresh subagents/x.jsonl keeps an old temp dir out (%s)" % (_t12_names,))
 check(_t12_names == sorted(_t12_names) and len(_t12_names) == 2,
       "T12-order: exactly the 2 candidates, sorted by path (%s)" % (_t12_names,))
+for _n, _why in (("-tmp-freshdir", "a dir touched 1 h ago over 20-day-old files"),
+                 ("-tmp-deep", "a fresh file two levels down (a/b/c.jsonl)"),
+                 ("-tmp-subdironly", "a subdir whose only change is a delete 1 h ago"),
+                 ("-tmp-unreadable", "an unreadable subdir hiding a fresh file"),
+                 ("-tmp-link", "a symlink to an old dir")):
+    check(isinstance(_t12_names, list) and _n not in _t12_names,
+          "T12-kept: %s is never a candidate (%s)" % (_why, _t12_names))
+try:
+    _c19 = [os.path.basename(c["dir"]) for c in _t12_sel(_t12_root, _T12_NOW, 19, detect._FOREIGN_TEMP_PREFIXES)]
+    _c21 = [os.path.basename(c["dir"]) for c in _t12_sel(_t12_root, _T12_NOW, 21, detect._FOREIGN_TEMP_PREFIXES)]
+except Exception as _e:
+    _c19 = _c21 = "raised %r" % (_e,)
+check("-tmp-old" in _c19 and "-tmp-old" not in _c21,
+      "T12-cutoff: a 20-day-old dir is in at 19 days and out at 21 (%s / %s)" % (_c19, _c21))
 check(set(_t12_c[0]) >= {"dir", "dir_mtime", "newest_file_mtime", "age_days", "files", "bytes"} if _t12_c else False,
       "T12-shape: each candidate carries dir/dir_mtime/newest_file_mtime/age_days/files/bytes")
 
@@ -3605,6 +3629,14 @@ try:
     check("-tmp-old" in out and "2 dirs" in out and "dry run" in out.lower(),
           "T12-dry-run-report: names the candidates, the count and says it is a dry run (%r)" % out[-300:])
 
+    out, err, rc = launch(["prune-temp"])
+    check(rc == 0 and "2 dirs" in out and "older than 14 days" in out,
+          "T12-default-14: with no --older-than the 14-day default selects the same 2 dirs (%r)" % out[-200:])
+    _before = _t12_snapshot(_t12_root)
+    _hook_tp = os.path.join(_t12_root, "-tmp-old", "s.jsonl")
+    _hout, _herr, _hrc = runx([], stdin=json.dumps({"transcript_path": _hook_tp, "session_id": "NEW", "source": "startup"}))
+    check(_hrc == 0 and _t12_snapshot(_t12_root) == _before and not os.path.exists(_t12_q),
+          "T12-hook-read-only-delivered: a real SessionStart run over old temp dirs changes nothing (rc %s)" % _hrc)
     _before = _t12_snapshot(_t12_root)
     out, err, rc = launch(["prune-temp", "--older-than", "3"])
     check(rc == 2 and "7" in err and _t12_snapshot(_t12_root) == _before,
@@ -3646,29 +3678,49 @@ try:
 
     # Second batch, while a quarantine is HELD: the refusals must not be confused with "no manifest".
     _t12_put(_t12_root, "-tmp-later", {"s.jsonl": 20}, 20)
+    _t12_put(_t12_root, "-tmp-later2", {"new.jsonl": 20, "old.jsonl": 25}, 20)
     out, err, rc = launch(["prune-temp", "--older-than", "14", "--apply"])
     _held = os.path.join(_t12_q, "-tmp-later")
     out, err, rc2 = launch(["prune-temp", "--apply", "--purge"])
     check(rc == 0 and rc2 == 2 and os.path.isdir(_held) and os.path.exists(_qm),
           "T12-exclusive-held: --apply --purge with a quarantine held is refused and purges nothing (rc %s/%s)" % (rc, rc2))
-    with open(os.path.join(_held, "late.jsonl"), "w") as fh:
-        fh.write("written after quarantine")
+    try:  # a mutant may already have destroyed these; the suite must still reach its summary
+        with open(os.path.join(_held, "late.jsonl"), "w") as fh:
+            fh.write("written after quarantine")
+        os.remove(os.path.join(_t12_q, "-tmp-later2", "old.jsonl"))  # count changes, newest does not
+    except OSError:
+        pass
     out, err, rc = launch(["prune-temp", "--purge"])
     try:
         _kept = [os.path.basename(e["dir"]) for e in json.load(open(_qm))["dirs"]]
     except Exception as _e:
         _kept = "unreadable %r" % (_e,)
-    check(rc == 0 and os.path.isdir(_held) and _kept == ["-tmp-later"] and "changed" in err,
+    check(rc == 0 and os.path.isdir(_held) and "-tmp-later" in _kept and "changed" in err,
           "T12-purge-changed: a quarantined dir written to since --apply is kept and stays in the manifest (rc %s, %s, %r)"
           % (rc, _kept, err.strip()))
+    check(os.path.isdir(os.path.join(_t12_q, "-tmp-later2")) and "-tmp-later2" in _kept,
+          "T12-purge-count: a quarantined dir that lost a file (newest mtime unchanged) is kept (%s)" % (_kept,))
 
     # The purge deletes ONLY quarantine/<basename>: a manifest naming a path outside is not followed.
-    _outside = _t12_put(tempfile.mkdtemp(), "-tmp-outside", {"s.jsonl": 30}, 30)
-    os.makedirs(_t12_q, exist_ok=True)
-    with open(_qm, "w") as fh:
-        json.dump({"dirs": [{"dir": os.path.join("..", "..", _outside), "newest_file_mtime": 0, "files": 1}]}, fh)
+    _outside = _t12_put(tempfile.mkdtemp(), "-tmp-outside-%d" % os.getpid(), {"s.jsonl": 30}, 30)
+    _of, _, _ofn, _ = detect._tree_stats(_outside)
+    _T0 = _T12_NOW - 40 * _T12_D
+
+    def _t12_plant(entries_fn):
+        os.makedirs(_t12_q, exist_ok=True)  # a mutant may never have created it
+        with open(_qm, "w") as fh:
+            json.dump({"dirs": entries_fn()}, fh)
+        os.utime(_qm, (_T0, _T0))
+
+    _t12_plant(lambda: [])
+    _qf, _, _qfn, _ = detect._tree_stats(_t12_q)  # the quarantine root's own stats, manifest included
+    _t12_plant(lambda: [{"dir": _outside, "newest_file_mtime": _of, "files": _ofn},
+                        {"dir": "", "newest_file_mtime": _qf, "files": _qfn}])
     out, err, rc = launch(["prune-temp", "--purge"])
-    check(os.path.isdir(_outside), "T12-purge-confined: a manifest entry pointing outside the quarantine is never deleted")
+    check(os.path.isdir(_outside), "T12-purge-confined: a manifest entry naming a real dir outside the quarantine "
+          "(its stats matching) is never deleted")
+    check(os.path.isdir(_t12_q) and os.path.isdir(_held),
+          "T12-purge-empty-name: an entry whose name normalises to nothing never targets the quarantine root")
 finally:
     for _k, _v in _T12_SAVE.items():
         if _v is None:
@@ -3676,9 +3728,78 @@ finally:
         else:
             os.environ[_k] = _v
 
-# The hook path never prunes: no-argument (hook) mode never calls the selector.
-_hook_src = open(SCRIPT).read().split("def _run_auto", 1)[-1].split("\ndef ", 1)[0]
-check("prune" not in _hook_src, "T12-hook-read-only: the SessionStart path never reaches prune-temp")
+# Isolated roots for the apply edge cases (each its own projects root + state dir).
+def _t12_iso(env_extra, argv):
+    save = {k: os.environ.get(k) for k in ("RESUME_INTERRUPTED_PROJECTS_ROOT", "RESUME_INTERRUPTED_STATE_DIR",
+                                           "XDG_STATE_HOME")}
+    try:
+        for k, v in env_extra.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        return launch(argv)
+    finally:
+        for k, v in save.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+_r = tempfile.mkdtemp(); _st = tempfile.mkdtemp()
+_t12_put(_r, "-tmp-a", {"s.jsonl": 20}, 20)
+_t12_put(_r, "-tmp-b", {"s.jsonl": 20}, 20)
+os.makedirs(os.path.join(_st, "quarantine", "-tmp-a"))                # -tmp-a cannot move
+out, err, rc = _t12_iso({"RESUME_INTERRUPTED_PROJECTS_ROOT": _r, "RESUME_INTERRUPTED_STATE_DIR": _st},
+                        ["prune-temp", "--apply"])
+try:
+    _mn = [os.path.basename(e["dir"]) for e in json.load(open(os.path.join(_st, "quarantine", "quarantine-manifest.json")))["dirs"]]
+except Exception as _e:
+    _mn = "unreadable %r" % (_e,)
+check(rc == 1 and _mn == ["-tmp-b"] and os.path.isdir(os.path.join(_r, "-tmp-a")),
+      "T12-partial: a blocked move gives rc 1 and the manifest names only what moved (rc %s, %s)" % (rc, _mn))
+
+_r = tempfile.mkdtemp(); _st = tempfile.mkdtemp()
+_t12_put(_r, "-tmp-a", {"s.jsonl": 20}, 20)
+os.makedirs(os.path.join(_st, "quarantine", "-tmp-a"))
+out, err, rc = _t12_iso({"RESUME_INTERRUPTED_PROJECTS_ROOT": _r, "RESUME_INTERRUPTED_STATE_DIR": _st},
+                        ["prune-temp", "--apply"])
+check(rc == 1 and not os.path.exists(os.path.join(_st, "quarantine", "quarantine-manifest.json")),
+      "T12-none-moved: when nothing moves no manifest is left to block the next --apply (rc %s)" % rc)
+
+_r = tempfile.mkdtemp(); _xdg = tempfile.mkdtemp()
+_t12_put(_r, "-tmp-a", {"s.jsonl": 20}, 20)
+out, err, rc = _t12_iso({"RESUME_INTERRUPTED_PROJECTS_ROOT": _r, "RESUME_INTERRUPTED_STATE_DIR": None,
+                         "XDG_STATE_HOME": _xdg}, ["prune-temp", "--apply"])
+check(rc == 0 and os.path.isdir(os.path.join(_xdg, "resume-interrupted", "quarantine", "-tmp-a"))
+      and os.listdir(_r) == [],
+      "T12-default-quarantine: with no override the quarantine is <XDG state>/resume-interrupted/quarantine, "
+      "outside the projects root (rc %s, %r)" % (rc, err.strip()))
+
+# The re-check right before each move: a dir written to between the scan and the move stays put.
+_r = tempfile.mkdtemp(); _st = tempfile.mkdtemp()
+_fresh = _t12_put(_r, "-tmp-fresh", {"s.jsonl": 1 / 24.0}, 1 / 24.0)
+_T12_SAVE2 = {k: os.environ.get(k) for k in ("RESUME_INTERRUPTED_PROJECTS_ROOT", "RESUME_INTERRUPTED_STATE_DIR")}
+_orig_sel = detect.select_stale_temp_projects
+os.environ["RESUME_INTERRUPTED_PROJECTS_ROOT"] = _r
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = _st
+detect.select_stale_temp_projects = lambda root, now, d, pr: [  # the scan's (now stale) view
+    {"dir": _fresh, "dir_mtime": 0.0, "newest_file_mtime": 0.0, "age_days": 99.0, "files": 1, "bytes": 100}]
+try:
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        _rc = detect._cli_prune_temp({"apply": True, "purge": False, "older_than": 14})
+except Exception as _e:
+    _rc = "raised %r" % (_e,)
+finally:
+    detect.select_stale_temp_projects = _orig_sel
+    for _k, _v in _T12_SAVE2.items():
+        if _v is None:
+            os.environ.pop(_k, None)
+        else:
+            os.environ[_k] = _v
+check(_rc == 1 and os.path.isdir(_fresh),
+      "T12-recheck: a dir written to after the scan is not moved (rc %s)" % (_rc,))
 
 print("\n%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)

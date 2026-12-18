@@ -1865,13 +1865,23 @@ PRUNE_DEFAULT_DAYS = 14
 _QUARANTINE_MANIFEST = "quarantine-manifest.json"
 
 
+def _raise_oserror(e):
+    raise e
+
+
+def _write_manifest(qman, data):
+    with open(qman + ".tmp", "w") as fh:
+        json.dump(data, fh, indent=1)
+    os.replace(qman + ".tmp", qman)
+
+
 def _tree_stats(p):
     """(newest_file_mtime, newest_dir_mtime, files, bytes) over the WHOLE tree: a write
     into subagents/ bumps neither the top dir nor any top-level file. lstat, no symlinks."""
     newest_f = 0.0
     newest_d = os.lstat(p).st_mtime
     files = nbytes = 0
-    for dp, dns, fns in os.walk(p):
+    for dp, dns, fns in os.walk(p, onerror=_raise_oserror):  # unreadable subtree -> OSError -> kept
         for n in dns:
             newest_d = max(newest_d, os.lstat(os.path.join(dp, n)).st_mtime)
         for n in fns:
@@ -1917,7 +1927,8 @@ def _cli_prune_temp(opts):
     if opts["apply"] and os.path.exists(qman):
         raise _CliError("a quarantine is already held at %s — run `interrupted prune-temp --purge` "
                         "(or restore it by hand) before quarantining another batch" % qdir)
-    cands = select_stale_temp_projects(root, time.time(), opts["older_than"], _FOREIGN_TEMP_PREFIXES)
+    now = time.time()
+    cands = select_stale_temp_projects(root, now, opts["older_than"], _FOREIGN_TEMP_PREFIXES)
     for c in cands:
         print("%6.1f d  %6d files  %12d bytes  %s" % (c["age_days"], c["files"], c["bytes"], os.path.basename(c["dir"])))
     total_f = sum(c["files"] for c in cands)
@@ -1930,24 +1941,34 @@ def _cli_prune_temp(opts):
     if not cands:
         return 0
     os.makedirs(qdir, mode=0o700, exist_ok=True)
-    tmp = qman + ".tmp"
-    with open(tmp, "w") as fh:  # manifest first: a purge only ever deletes what it names
-        json.dump({"created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                   "projects_root": root, "older_than_days": opts["older_than"], "dirs": cands}, fh, indent=1)
-    os.replace(tmp, qman)
-    moved = 0
+    if os.stat(qdir).st_dev != os.stat(root).st_dev:
+        raise _CliError("the quarantine %s is on another volume than %s: a move would be a copy, "
+                        "not a reversible rename. Point RESUME_INTERRUPTED_STATE_DIR at a dir on "
+                        "the same volume" % (qdir, root))
+    head = {"created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "projects_root": root, "older_than_days": opts["older_than"]}
+    _write_manifest(qman, dict(head, dirs=cands))  # first: a crash mid-move leaves nothing unnamed
+    cutoff = now - opts["older_than"] * 86400.0
+    moved = []
     for c in cands:
         dest = os.path.join(qdir, os.path.basename(c["dir"]))
         try:
             if os.path.exists(dest):
                 raise OSError("already in the quarantine")
+            newest_f, newest_d, _, _ = _tree_stats(c["dir"])
+            if max(newest_f, newest_d) >= cutoff:
+                raise OSError("written to since the scan")
             os.rename(c["dir"], dest)  # same volume: a rename, fully reversible
-            moved += 1
+            moved.append(c)
         except OSError as e:
             sys.stderr.write("interrupted: could not quarantine %s: %s\n" % (c["dir"], e))
+    if moved:
+        _write_manifest(qman, dict(head, dirs=moved))  # names exactly what is in the quarantine
+    else:
+        os.remove(qman)  # nothing held: never leave a manifest that blocks the next --apply
     print("Quarantined %d of %d dirs in %s (manifest: %s). Nothing deleted; "
-          "`interrupted prune-temp --purge` deletes them." % (moved, len(cands), qdir, qman))
-    return 0 if moved == len(cands) else 1
+          "`interrupted prune-temp --purge` deletes them." % (len(moved), len(cands), qdir, qman))
+    return 0 if len(moved) == len(cands) else 1
 
 
 def _prune_purge(qdir, qman):
@@ -1961,8 +1982,11 @@ def _prune_purge(qdir, qman):
     purged = 0
     kept = []
     for e in entries:
-        p = os.path.join(qdir, os.path.basename(str(e.get("dir", ""))))  # never a path from the manifest
+        name = os.path.basename(os.path.normpath(str(e.get("dir", ""))))  # never a path from the manifest
+        p = None if name in ("", ".", "..", _QUARANTINE_MANIFEST) else os.path.join(qdir, name)
         try:
+            if p is None:
+                raise OSError("%r is not a quarantined dir name" % (e.get("dir"),))
             if os.path.islink(p) or not os.path.isdir(p):
                 raise OSError("vanished from the quarantine")
             newest_f, _, files, _ = _tree_stats(p)
@@ -1971,13 +1995,11 @@ def _prune_purge(qdir, qman):
             shutil.rmtree(p)
             purged += 1
         except OSError as err:
-            if os.path.isdir(p):
+            if p and os.path.isdir(p):
                 kept.append(e)  # still quarantined: stays in the manifest, never orphaned
-            sys.stderr.write("interrupted: skipped %s: %s\n" % (os.path.basename(p), err))
+            sys.stderr.write("interrupted: skipped %s: %s\n" % (name or e.get("dir"), err))
     if kept:
-        with open(qman + ".tmp", "w") as fh:
-            json.dump({"dirs": kept}, fh, indent=1)
-        os.replace(qman + ".tmp", qman)
+        _write_manifest(qman, {"dirs": kept})
     else:
         os.remove(qman)
     print("Purged %d dirs from %s; %d still held." % (purged, qdir, len(kept)))
