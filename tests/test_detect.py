@@ -3644,6 +3644,24 @@ try:
           "T12-purge-reverify: a vanished quarantined dir is skipped with a warning, the rest purged, rc 0 (rc %s, left %s, %r)"
           % (rc, _left, err.strip()))
 
+    # Second batch, while a quarantine is HELD: the refusals must not be confused with "no manifest".
+    _t12_put(_t12_root, "-tmp-later", {"s.jsonl": 20}, 20)
+    out, err, rc = launch(["prune-temp", "--older-than", "14", "--apply"])
+    _held = os.path.join(_t12_q, "-tmp-later")
+    out, err, rc2 = launch(["prune-temp", "--apply", "--purge"])
+    check(rc == 0 and rc2 == 2 and os.path.isdir(_held) and os.path.exists(_qm),
+          "T12-exclusive-held: --apply --purge with a quarantine held is refused and purges nothing (rc %s/%s)" % (rc, rc2))
+    with open(os.path.join(_held, "late.jsonl"), "w") as fh:
+        fh.write("written after quarantine")
+    out, err, rc = launch(["prune-temp", "--purge"])
+    try:
+        _kept = [os.path.basename(e["dir"]) for e in json.load(open(_qm))["dirs"]]
+    except Exception as _e:
+        _kept = "unreadable %r" % (_e,)
+    check(rc == 0 and os.path.isdir(_held) and _kept == ["-tmp-later"] and "changed" in err,
+          "T12-purge-changed: a quarantined dir written to since --apply is kept and stays in the manifest (rc %s, %s, %r)"
+          % (rc, _kept, err.strip()))
+
     # The purge deletes ONLY quarantine/<basename>: a manifest naming a path outside is not followed.
     _outside = _t12_put(tempfile.mkdtemp(), "-tmp-outside", {"s.jsonl": 30}, 30)
     os.makedirs(_t12_q, exist_ok=True)
