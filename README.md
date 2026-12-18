@@ -161,7 +161,11 @@ Three guarantees worth knowing, because each is enforced by a test:
 - **No session is ever silently unreachable.** A page always carries at least one whole
   session; if the character budget is too small to hold even one, the session still ships
   and the output *says* the budget couldn't be honoured rather than overshooting quietly.
-- **Read-only throughout.** No transcript and no recovery state is modified.
+- **Read-only, with two named exceptions.** No recovery state is modified; the SessionStart
+  hook never writes. `mark-picked-up` writes the picked-up marks file, and
+  `interrupted prune-temp` (dry run by default) can quarantine, then purge, throwaway
+  temp project dirs older than 14 days (floor 7), aged by the newest write anywhere in
+  the dir, so a live session's transcript is never a candidate.
 
 The `interrupted` command and the plugin's SessionStart hook are the same file in two
 modes, split on one rule: **no arguments means hook mode** (the hook is invoked with none,
