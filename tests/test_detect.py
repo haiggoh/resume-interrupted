@@ -3517,5 +3517,150 @@ if _T11_SAVE is None:
 else:
     os.environ["FA_TAKEOVER_DIR"] = _T11_SAVE
 
+# --- T12 (0.10.7): `interrupted prune-temp` — quarantine-then-purge of throwaway project dirs ---
+print("== T12: prune-temp ==")
+import shutil
+_T12_NOW = time.time()
+_T12_D = 86400.0
+
+
+def _t12_put(root, name, files, dir_age_d, sub_ages=None):
+    """A project dir whose files have the given ages (days); dir mtimes set LAST, since
+    creating a file bumps its parent. sub_ages: {relpath: age_days} under subdirectories."""
+    p = os.path.join(root, name)
+    os.makedirs(p)
+    for fn, age_d in files.items():
+        fp = os.path.join(p, fn)
+        with open(fp, "w") as fh:
+            fh.write("x" * 100)
+        os.utime(fp, (_T12_NOW - age_d * _T12_D,) * 2)
+    for rel, age_d in (sub_ages or {}).items():
+        fp = os.path.join(p, rel)
+        os.makedirs(os.path.dirname(fp), exist_ok=True)
+        with open(fp, "w") as fh:
+            fh.write("y" * 50)
+        os.utime(fp, (_T12_NOW - age_d * _T12_D,) * 2)
+        os.utime(os.path.dirname(fp), (_T12_NOW - dir_age_d * _T12_D,) * 2)
+    os.utime(p, (_T12_NOW - dir_age_d * _T12_D,) * 2)
+    return p
+
+
+def _t12_fixture():
+    root = tempfile.mkdtemp()
+    _t12_put(root, "-tmp-retain", {"s.jsonl": 1 / 24.0}, 20)           # live append, stale dir
+    _t12_put(root, "-tmp-old", {"s.jsonl": 20}, 20)                   # candidate
+    _t12_put(root, "-private-var-folders-old", {"a.jsonl": 21, "b.jsonl": 22}, 21)  # candidate
+    _t12_put(root, "important-tmp-data", {"s.jsonl": 30}, 30)         # prefix not at position 0
+    _t12_put(root, "-Users-me-proj", {"s.jsonl": 40}, 40)             # non-temp, old
+    _t12_put(root, "-tmp-sub", {"s.jsonl": 20}, 20, {"subagents/x.jsonl": 1 / 24.0})  # subagent fresh
+    _t12_put(root, "-tmp-young", {"s.jsonl": 3}, 3)                   # too young
+    return root
+
+
+def _t12_snapshot(root):
+    out = []
+    for dp, dns, fns in os.walk(root):
+        for n in sorted(dns + fns):
+            st = os.lstat(os.path.join(dp, n))
+            out.append((os.path.relpath(os.path.join(dp, n), root), st.st_mtime, st.st_size))
+    return sorted(out)
+
+
+_t12_sel = getattr(detect, "select_stale_temp_projects", None)
+_t12_root = _t12_fixture()
+try:
+    _t12_c = _t12_sel(_t12_root, _T12_NOW, 14, detect._FOREIGN_TEMP_PREFIXES)
+    _t12_names = [os.path.basename(c["dir"]) for c in _t12_c]
+except Exception as _e:
+    _t12_c, _t12_names = [], "raised %r" % (_e,)
+check(isinstance(_t12_names, list) and "-tmp-retain" not in _t12_names,
+      "T12-retention: dir mtime 20 d old + transcript written 1 h ago is NOT a candidate (%s)" % (_t12_names,))
+_t12_old = [c for c in _t12_c if os.path.basename(c["dir"]) == "-tmp-old"]
+check(len(_t12_old) == 1 and int(_t12_old[0]["age_days"]) == 20 and _t12_old[0]["bytes"] == 100
+      and _t12_old[0]["files"] == 1,
+      "T12-candidate: a 20-day-old temp dir IS a candidate with age_days 20, 1 file, 100 bytes (%s)" % (_t12_old,))
+check(isinstance(_t12_names, list) and "-private-var-folders-old" in _t12_names
+      and "important-tmp-data" not in _t12_names,
+      "T12-prefix-exact: a temp prefix at position 0 matches; 'important-tmp-data' does not (%s)" % (_t12_names,))
+check(isinstance(_t12_names, list) and "-Users-me-proj" not in _t12_names and "-tmp-young" not in _t12_names,
+      "T12-non-temp-untouched: non-temp and younger-than-threshold dirs never in the manifest (%s)" % (_t12_names,))
+check(isinstance(_t12_names, list) and "-tmp-sub" not in _t12_names,
+      "T12-subagent-fresh: a fresh subagents/x.jsonl keeps an old temp dir out (%s)" % (_t12_names,))
+check(_t12_names == sorted(_t12_names) and len(_t12_names) == 2,
+      "T12-order: exactly the 2 candidates, sorted by path (%s)" % (_t12_names,))
+check(set(_t12_c[0]) >= {"dir", "dir_mtime", "newest_file_mtime", "age_days", "files", "bytes"} if _t12_c else False,
+      "T12-shape: each candidate carries dir/dir_mtime/newest_file_mtime/age_days/files/bytes")
+
+# The CLI, through the real launcher, against a pinned projects root + state dir.
+_T12_SAVE = {k: os.environ.get(k) for k in ("RESUME_INTERRUPTED_PROJECTS_ROOT", "RESUME_INTERRUPTED_STATE_DIR")}
+_t12_state = tempfile.mkdtemp()
+os.environ["RESUME_INTERRUPTED_PROJECTS_ROOT"] = _t12_root
+os.environ["RESUME_INTERRUPTED_STATE_DIR"] = _t12_state
+_t12_q = os.path.join(_t12_state, "quarantine")
+try:
+    _before = _t12_snapshot(_t12_root)
+    out, err, rc = launch(["prune-temp", "--older-than", "14"])
+    check(rc == 0 and _t12_snapshot(_t12_root) == _before and not os.path.exists(_t12_q),
+          "T12-dry-run-no-changes: the default run changes nothing (rc %s, quarantine absent)" % rc)
+    check("-tmp-old" in out and "2 dirs" in out and "dry run" in out.lower(),
+          "T12-dry-run-report: names the candidates, the count and says it is a dry run (%r)" % out[-300:])
+
+    _before = _t12_snapshot(_t12_root)
+    out, err, rc = launch(["prune-temp", "--older-than", "3"])
+    check(rc == 2 and "7" in err and _t12_snapshot(_t12_root) == _before,
+          "T12-floor: --older-than below the 7-day floor is refused before anything runs (rc %s, %r)" % (rc, err.strip()))
+    out, err, rc = launch(["prune-temp", "--apply", "--purge"])
+    check(rc == 2 and _t12_snapshot(_t12_root) == _before,
+          "T12-exclusive: --apply with --purge is refused before anything runs (rc %s)" % rc)
+    out, err, rc = launch(["prune-temp", "--purge"])
+    check(rc != 0 and _t12_snapshot(_t12_root) == _before,
+          "T12-purge-needs-manifest: --purge with no quarantine manifest fails and changes nothing (rc %s)" % rc)
+
+    _n_before = len(os.listdir(_t12_root))
+    out, err, rc = launch(["prune-temp", "--older-than", "14", "--apply"])
+    _qm = os.path.join(_t12_q, "quarantine-manifest.json")
+    try:
+        _man = json.load(open(_qm))
+        _man_names = sorted(os.path.basename(e["dir"]) for e in _man["dirs"])
+    except Exception as _e:
+        _man_names = "unreadable %r" % (_e,)
+    _qd = sorted(n for n in os.listdir(_t12_q) if n != "quarantine-manifest.json") if os.path.isdir(_t12_q) else []
+    check(rc == 0 and _man_names == ["-private-var-folders-old", "-tmp-old"] and _qd == _man_names
+          and len(os.listdir(_t12_root)) == _n_before - 2
+          and os.path.isdir(os.path.join(_t12_root, "-tmp-retain"))
+          and os.path.isdir(os.path.join(_t12_root, "-Users-me-proj")),
+          "T12-apply-quarantine: exactly the manifest dirs move, manifest written, root drops by 2 (rc %s, %s, %s)"
+          % (rc, _man_names, _qd))
+    _before = _t12_snapshot(_t12_root)
+    out, err, rc = launch(["prune-temp", "--older-than", "14", "--apply"])
+    check(rc != 0 and _t12_snapshot(_t12_root) == _before and "purge" in err.lower(),
+          "T12-one-batch: a second --apply while a quarantine is held is refused (rc %s, %r)" % (rc, err.strip()))
+
+    shutil.rmtree(os.path.join(_t12_q, "-tmp-old"), ignore_errors=True)  # another cleaner got there first
+    out, err, rc = launch(["prune-temp", "--purge"])
+    _left = sorted(os.listdir(_t12_q)) if os.path.isdir(_t12_q) else []
+    check(rc == 0 and "-tmp-old" in err and _left == []
+          and os.path.isdir(os.path.join(_t12_root, "-tmp-retain")),
+          "T12-purge-reverify: a vanished quarantined dir is skipped with a warning, the rest purged, rc 0 (rc %s, left %s, %r)"
+          % (rc, _left, err.strip()))
+
+    # The purge deletes ONLY quarantine/<basename>: a manifest naming a path outside is not followed.
+    _outside = _t12_put(tempfile.mkdtemp(), "-tmp-outside", {"s.jsonl": 30}, 30)
+    os.makedirs(_t12_q, exist_ok=True)
+    with open(_qm, "w") as fh:
+        json.dump({"dirs": [{"dir": os.path.join("..", "..", _outside), "newest_file_mtime": 0, "files": 1}]}, fh)
+    out, err, rc = launch(["prune-temp", "--purge"])
+    check(os.path.isdir(_outside), "T12-purge-confined: a manifest entry pointing outside the quarantine is never deleted")
+finally:
+    for _k, _v in _T12_SAVE.items():
+        if _v is None:
+            os.environ.pop(_k, None)
+        else:
+            os.environ[_k] = _v
+
+# The hook path never prunes: no-argument (hook) mode never calls the selector.
+_hook_src = open(SCRIPT).read().split("def _run_auto", 1)[-1].split("\ndef ", 1)[0]
+check("prune" not in _hook_src, "T12-hook-read-only: the SessionStart path never reaches prune-temp")
+
 print("\n%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)
