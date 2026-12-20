@@ -3967,5 +3967,69 @@ finally:
 check(_alive is True and _dead is False,
       "registry-liveness-not-cached: a pid that dies between calls is not served from the cache (%r -> %r)" % (_alive, _dead))
 
+# ---- M1 QC hardening (out-of-family review): pin each part of the memo contract ----------------
+print("== memo hardening ==")
+# A: size is part of the identity (an append that restores mtime must still be re-read)
+_fa = session([U("go"), A("working"), LP("go")])
+_ns0 = os.stat(_fa).st_mtime_ns
+_wa = detect.classify(_fa)["work_count"]
+with open(_fa, "a", encoding="utf-8") as _fh:
+    _fh.write(json.dumps(A("more work")) + "\n")
+os.utime(_fa, ns=(_ns0, _ns0))
+check(detect.classify(_fa)["work_count"] == _wa + 1,
+      "memo-key-size: an append with a restored mtime is re-read (size is in the identity)")
+
+# B: mtime_ns is part of the identity (same size, new content, new mtime)
+_fb = session([U("go"), A("working"), A("done"), LP("go")])
+_wb = detect.classify(_fb)["work_count"]
+_raw = open(_fb).read()
+_alt = _raw.replace('"role": "assistant"', '"role": "assistanx"', 1)
+assert len(_alt) == len(_raw) and _alt != _raw
+open(_fb, "w").write(_alt)
+_nsb = os.stat(_fb).st_mtime_ns + 5_000_000_000
+os.utime(_fb, ns=(_nsb, _nsb))
+_wb2 = detect.classify(_fb)["work_count"]
+check(_wb2 == detect._classify_uncached(_fb)["work_count"] and _wb2 != _wb,
+      "memo-key-mtime: same-size rewrite with a new mtime is re-read (%s -> %s)" % (_wb, _wb2))
+
+# C: a file that vanished after being cached is not served from the cache
+_fc = session([U("go"), A("working"), A("done"), LP("go")])
+_stale = detect.classify(_fc)
+os.remove(_fc)
+_gone_info = detect.classify(_fc)
+check(_gone_info == detect._classify_uncached(_fc) and _gone_info != _stale,
+      "memo-vanished-not-stale: classify() of a deleted, previously cached file is the empty answer")
+
+# D: a non-uuid-shaped last uuid still uses the substring scan
+_dd, _olds = _cont_proj(["legacy-id-77"], [("fork-dddd.jsonl", [dict(A("see legacy-id-77 above"), uuid="x-1")])])
+check(detect._find_continuation_by_uuid(_dd, _olds[0])[0] == "fork-dddd",
+      "substring-fallback: a non-uuid-shaped needle is still found by substring")
+
+# E: the token index reads the WHOLE newer file, not just its head
+_dd, _olds = _cont_proj([_u1], [("fork-eeee.jsonl", [dict(A("x" * 9000), uuid=str(_uuidmod.uuid4())),
+                                                       dict(A("tail"), uuid=str(_uuidmod.uuid4()), parentUuid=_u1)])])
+check(detect._find_continuation_by_uuid(_dd, _olds[0])[0] == "fork-eeee",
+      "token-index-reads-whole-file: a needle after the first 9 KB is still found")
+
+# F: a non-object JSON line is skipped when looking for the last uuid (the old code crashed here)
+_dd, _olds = _cont_proj([_u1], [("fork-ffff.jsonl", [dict(A("c"), uuid=str(_uuidmod.uuid4()), parentUuid=_u1)])])
+with open(_olds[0], "a") as _fh:
+    _fh.write("[1, 2]\n")
+os.utime(_olds[0], (time.time() - 500, time.time() - 500))
+try:
+    _rf = detect._find_continuation_by_uuid(_dd, _olds[0])[0]
+except Exception as _e:
+    _rf = "raised %r" % (_e,)
+check(_rf == "fork-ffff", "last-uuid-skips-non-object-lines: a JSON array line does not hide the real last uuid (%r)" % (_rf,))
+
+# G: one corrupt registry file does not blind session_live to the others
+_rg = tempfile.mkdtemp()
+with open(os.path.join(_rg, "bad.json"), "w") as fh:
+    fh.write("{not json")
+with open(os.path.join(_rg, "me.json"), "w") as fh:
+    json.dump({"pid": MY_PID, "sessionId": "sid-live-g", "startedAt": NOW_MS}, fh)
+check(detect.session_live("sid-live-g", _rg) is True,
+      "registry-corrupt-file-skipped: an unparseable registry file is skipped, the live entry still answers")
+
 print("\n%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)
