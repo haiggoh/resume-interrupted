@@ -3828,5 +3828,82 @@ _again = detect.classify(_cm)
 check(_again["work_count"] != -99 and _again["reason"] != "tampered",
       "classify-returns-isolated-copy: mutating a returned dict does not poison the cache")
 
+# ---- perf (v0.10.8): the continuation lookup reads each newer file at most once -----------------
+print("== continuation uuid index ==")
+import uuid as _uuidmod
+
+
+def _cont_proj(old_uuids, newer):
+    """A project dir: one old transcript per entry of old_uuids (last record carries that uuid) and
+    newer = [(name, [records])] written afterwards with a later mtime. Returns (dir, [old paths])."""
+    dd = tempfile.mkdtemp(); olds = []
+    for i, uu in enumerate(old_uuids):
+        po = os.path.join(dd, "old%d.jsonl" % i)
+        with open(po, "w") as fh:
+            fh.write(json.dumps(dict(U("work"), uuid=uu)) + "\n")
+        os.utime(po, (time.time() - 500, time.time() - 500)); olds.append(po)
+    for name, recs in newer:
+        pn = os.path.join(dd, name)
+        with open(pn, "w") as fh:
+            for r in recs:
+                fh.write(json.dumps(r) + "\n")
+        os.utime(pn, (time.time() - 50, time.time() - 50))
+    return dd, olds
+
+
+_u1, _u2 = str(_uuidmod.uuid4()), str(_uuidmod.uuid4())
+_dd, _olds = _cont_proj([_u1], [("fork-aaaa.jsonl", [dict(A("resumed"), uuid=str(_uuidmod.uuid4()),
+                                                            parentUuid=_u1)])])
+check(detect._find_continuation_by_uuid(_dd, _olds[0]) == ("fork-aaaa", os.path.join(_dd, "fork-aaaa.jsonl")),
+      "uuid-shaped-fork-continued: a real uuid4 last-uuid found in a newer file's parentUuid -> continued")
+
+_dd, _olds = _cont_proj([_u1], [("fork-bbbb.jsonl", [dict(A("see message %s for context" % _u1),
+                                                            uuid=str(_uuidmod.uuid4()))])])
+check(detect._find_continuation_by_uuid(_dd, _olds[0])[0] == "fork-bbbb",
+      "uuid-in-text-counts: the needle only inside a message TEXT still counts (substring semantics kept)")
+
+_dd, _olds = _cont_proj([_u1, _u2], [("n%d.jsonl" % i, [dict(A("x"), uuid=str(_uuidmod.uuid4()))])
+                                     for i in range(3)])
+_opens = {}
+_real_open = open
+
+
+def _counting_open(f, *a, **k):
+    if str(f).startswith(_dd) and "/n" in str(f):
+        _opens[f] = _opens.get(f, 0) + 1
+    return _real_open(f, *a, **k)
+
+
+detect.open = _counting_open
+try:
+    detect._UUID_TOKENS_CACHE.clear()
+    _r = [detect._find_continuation_by_uuid(_dd, o) for o in _olds]
+finally:
+    del detect.open
+check(_r == [(None, None), (None, None)] and len(_opens) == 3 and max(_opens.values()) == 1,
+      "newer-files-opened-once: two candidates x three newer files -> each newer file read once (%r)"
+      % (sorted(_opens.values()),))
+
+_dd, _olds = _cont_proj([_u1], [("gone.jsonl", [dict(A("x"), uuid=str(_uuidmod.uuid4()))])])
+_gone = os.path.join(_dd, "gone.jsonl")
+
+
+def _vanishing_open(f, *a, **k):
+    if str(f) == _gone and os.path.exists(_gone):
+        os.remove(_gone)
+    return _real_open(f, *a, **k)
+
+
+detect.open = _vanishing_open
+try:
+    detect._UUID_TOKENS_CACHE.clear()
+    _rv = detect._find_continuation_by_uuid(_dd, _olds[0])
+except Exception as _e:
+    _rv = "raised %r" % (_e,)
+finally:
+    del detect.open
+check(_rv == (None, None),
+      "vanished-newer-file: a file deleted between listing and reading is not a continuation, no crash (%r)" % (_rv,))
+
 print("\n%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)
