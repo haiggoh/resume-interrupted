@@ -3801,5 +3801,32 @@ finally:
 check(_rc == 1 and os.path.isdir(_fresh),
       "T12-recheck: a dir written to after the scan is not moved (rc %s)" % (_rc,))
 
+# ---- perf (v0.10.8): classify() is memoized per file identity --------------------------------
+print("== classify memo ==")
+_cm = session([U("go"), A("working"), A("done"), LP("go")])
+_calls = []
+_orig_records = detect._records
+detect._records = lambda p: (_calls.append(p), _orig_records(p))[1]
+try:
+    detect._CLASSIFY_CACHE.clear()
+    _c1 = detect.classify(_cm); _c2 = detect.classify(_cm)
+finally:
+    detect._records = _orig_records
+check(len(_calls) == 1 and _c1 == _c2,
+      "classify-memo-parses-once: two classify() calls on an unchanged file parse it once (%d parses)" % len(_calls))
+
+_before = detect.classify(_cm)["work_count"]
+with open(_cm, "a", encoding="utf-8") as _fh:
+    _fh.write(json.dumps(A("one more turn of work")) + "\n")
+_after = detect.classify(_cm)["work_count"]
+check(_after == _before + 1,
+      "classify-memo-invalidates-on-append: an appended record changes the file identity (%s -> %s)" % (_before, _after))
+
+_iso = detect.classify(_cm)
+_iso["work_count"] = -99; _iso["reason"] = "tampered"
+_again = detect.classify(_cm)
+check(_again["work_count"] != -99 and _again["reason"] != "tampered",
+      "classify-returns-isolated-copy: mutating a returned dict does not poison the cache")
+
 print("\n%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)

@@ -91,7 +91,7 @@ unrecoverable by design; there is nothing for this script's logic to detect or r
 is a Claude Code platform behaviour, not a bug in this detector.
 """
 
-import sys, os, json, glob, re, time, datetime, subprocess, shutil
+import sys, os, json, glob, re, time, datetime, subprocess, shutil, copy
 
 ERROR_SIGNATURES = ("Budget has been exceeded", "API Error: Request rejected", "usage limit reached")
 
@@ -295,6 +295,32 @@ def _records(path):
     except Exception:
         pass
     return out
+
+
+def _stat_key(path):
+    """File identity for the per-run memos: (path, mtime_ns, size), or None when the file cannot be
+    stat'd. An append (a live session writing) changes the size, so a stale entry is never served."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (path, st.st_mtime_ns, st.st_size)
+
+
+def _memo(cache, path, load):
+    """load(path), cached under the file's current identity; a None key means load uncached."""
+    key = _stat_key(path)
+    if key is None:
+        return load(path)
+    hit = cache.get(path)
+    if hit is not None and hit[0] == key:
+        return hit[1]
+    val = load(path)
+    cache[path] = (key, val)
+    return val
+
+
+_CLASSIFY_CACHE = {}
 
 
 def _human_text(msg):
@@ -592,6 +618,12 @@ def _headless(info):
 
 
 def classify(path):
+    """Memoized per file identity (the detector classifies the same transcript several times per run).
+    The caller gets a private copy: some callers mutate the returned dict."""
+    return copy.deepcopy(_memo(_CLASSIFY_CACHE, path, _classify_uncached))
+
+
+def _classify_uncached(path):
     """Return dict: interrupted, has_work, dangling, reason ('limit-kill'|'connection-drop'|'api-error'|'stalled'|'mid-tool'|'between-turns'|''),
     work_count (int: genuine assistant work turns), is_downtime_note (bool: the surfaced
     unanswered turn is a queued downtime note masked by a later continuation stub, i.e. not
