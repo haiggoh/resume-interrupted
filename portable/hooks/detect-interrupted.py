@@ -91,7 +91,7 @@ unrecoverable by design; there is nothing for this script's logic to detect or r
 is a Claude Code platform behaviour, not a bug in this detector.
 """
 
-import sys, os, json, glob, re, time, datetime, subprocess, shutil
+import sys, os, json, glob, re, time, datetime, subprocess, shutil, copy
 
 ERROR_SIGNATURES = ("Budget has been exceeded", "API Error: Request rejected", "usage limit reached")
 
@@ -222,6 +222,27 @@ def _ps_start_matches(pid, started_at_ms):
     return abs(started_at_ms - started_ms) <= START_MATCH_TOLERANCE_MS
 
 
+_REGISTRY_CACHE = {}
+
+
+def _load_registry_rec(path):
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _registry_records(d):
+    """[(path, parsed JSON)] for every readable *.json in d. The directory listing is live on every call
+    (a new entry is seen at once); only the per-file parse is memoized by file identity. Liveness
+    (pid alive, ps start) is NOT cached: callers check it on each call."""
+    out = []
+    for path in glob.glob(os.path.join(d, "*.json")):
+        try:
+            out.append((path, _memo(_REGISTRY_CACHE, path, _load_registry_rec)))
+        except Exception:
+            continue
+    return out
+
+
 def session_live(session_id, registry_dir=None):
     """True when a registry entry for session_id names a process that is running AND whose
     start time matches the recorded one — a recycled pid is a DIFFERENT process wearing the
@@ -240,15 +261,10 @@ def session_live(session_id, registry_dir=None):
                 _registry_warned["done"] = True
             return False
     try:
-        entries = glob.glob(os.path.join(d, "*.json"))
+        entries = _registry_records(d)
     except Exception:
         return False
-    for path in entries:
-        try:
-            with open(path, encoding="utf-8") as fh:
-                rec = json.load(fh)
-        except Exception:
-            continue
+    for path, rec in entries:
         if rec.get("sessionId") != session_id:
             continue
         try:
@@ -295,6 +311,32 @@ def _records(path):
     except Exception:
         pass
     return out
+
+
+def _stat_key(path):
+    """File identity for the per-run memos: (path, mtime_ns, size), or None when the file cannot be
+    stat'd. An append (a live session writing) changes the size, so a stale entry is never served."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (path, st.st_mtime_ns, st.st_size)
+
+
+def _memo(cache, path, load):
+    """load(path), cached under the file's current identity; a None key means load uncached."""
+    key = _stat_key(path)
+    if key is None:
+        return load(path)
+    hit = cache.get(path)
+    if hit is not None and hit[0] == key:
+        return hit[1]
+    val = load(path)
+    cache[path] = (key, val)
+    return val
+
+
+_CLASSIFY_CACHE = {}
 
 
 def _human_text(msg):
@@ -592,6 +634,12 @@ def _headless(info):
 
 
 def classify(path):
+    """Memoized per file identity (the detector classifies the same transcript several times per run).
+    The caller gets a private copy: some callers mutate the returned dict."""
+    return copy.deepcopy(_memo(_CLASSIFY_CACHE, path, _classify_uncached))
+
+
+def _classify_uncached(path):
     """Return dict: interrupted, has_work, dangling, reason ('limit-kill'|'connection-drop'|'api-error'|'stalled'|'mid-tool'|'between-turns'|''),
     work_count (int: genuine assistant work turns), is_downtime_note (bool: the surfaced
     unanswered turn is a queued downtime note masked by a later continuation stub, i.e. not
@@ -899,9 +947,10 @@ def _lineage_journal_root():
     return d, ""
 
 
-def _read_lineage_journal(root, root_sid):
-    """Read a lineage journal for root_sid. Returns list of parsed JSON lines, or [] on error/absent."""
-    path = os.path.join(root, "%s.jsonl" % root_sid)
+_JOURNAL_CACHE = {}
+
+
+def _parse_journal(path):
     out = []
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
@@ -918,6 +967,14 @@ def _read_lineage_journal(root, root_sid):
     except Exception:
         pass
     return out
+
+
+def _read_lineage_journal(root, root_sid):
+    """Read a lineage journal for root_sid. Returns list of parsed JSON lines, or [] on error/absent.
+    Parsed once per file identity (an appended event changes the size and is re-read); callers get a
+    fresh list over the shared event dicts, which no caller mutates."""
+    path = os.path.join(root, "%s.jsonl" % root_sid)
+    return list(_memo(_JOURNAL_CACHE, path, _parse_journal))
 
 
 def _find_takeover_successor(root, source_sid):
@@ -1369,15 +1426,10 @@ def _registry_live_started_at(session_id, registry_dir=None):
         if err:
             return None
     try:
-        entries = glob.glob(os.path.join(d, "*.json"))
+        entries = _registry_records(d)
     except Exception:
         return None
-    for path in entries:
-        try:
-            with open(path, encoding="utf-8") as fh:
-                rec = json.load(fh)
-        except Exception:
-            continue
+    for path, rec in entries:
         if rec.get("sessionId") != session_id:
             continue
         try:
@@ -1738,24 +1790,56 @@ def _taken_over_session(proj, current_sid=None):
     return None
 
 
+_UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_UUID_BYTES_RE = re.compile(rb"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_UUID_TOKENS_CACHE = {}
+
+
+def _last_uuid(path):
+    """The last record's truthy 'uuid' (same skip rules as _records: blank / bad-JSON lines are skipped),
+    found by scanning from the end so a long transcript is not fully parsed."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().splitlines()
+    except Exception:
+        return None
+    for line in reversed(lines):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        uid = rec.get("uuid") if isinstance(rec, dict) else None
+        if uid:
+            return uid
+    return None
+
+
+def _load_uuid_tokens(path):
+    with open(path, "rb") as fh:
+        return frozenset(m.decode("ascii") for m in _UUID_BYTES_RE.findall(fh.read()))
+
+
+def _uuid_tokens(path):
+    """Every uuid-shaped run in the file (memoized per file identity): one read answers every candidate."""
+    return _memo(_UUID_TOKENS_CACHE, path, _load_uuid_tokens)
+
+
 def _find_continuation_by_uuid(proj, path):
     """Find a newer transcript in proj_dir containing this transcript's last record uuid.
 
     Returns (continuation_sid, continuation_path) or (None, None).
-    Grep -F-style substring scan, files newer than this one only.
+    Files newer than this one only. A uuid-shaped needle is looked up in the file's memoized token set
+    (each newer file is read once per run, not once per candidate); anything else falls back to the
+    substring scan. shortcut: an abutting uuid-shaped run (>= 28 adjacent hex/dash chars glued to the
+    needle) could shadow it; upgrade only if a real transcript shows one.
     """
-    recs = _records(path)
-    if not recs:
-        return None, None
-    # Find the last record's uuid (from the message, if present)
-    last_uuid = None
-    for rec in reversed(recs):
-        uid = rec.get("uuid")
-        if uid:
-            last_uuid = uid
-            break
+    last_uuid = _last_uuid(path)
     if not last_uuid:
         return None, None
+    tokenized = isinstance(last_uuid, str) and _UUID_RE.fullmatch(last_uuid) is not None
 
     try:
         this_mtime = os.path.getmtime(path)
@@ -1768,6 +1852,10 @@ def _find_continuation_by_uuid(proj, path):
         except OSError:
             continue  # a file deleted mid-scan is simply not a continuation
         try:
+            if tokenized:
+                if last_uuid in _uuid_tokens(f):
+                    return _sid_of(f), f
+                continue
             with open(f, encoding="utf-8", errors="replace") as fh:
                 content = fh.read()
             if last_uuid in content:
