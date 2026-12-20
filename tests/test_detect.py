@@ -3905,5 +3905,67 @@ finally:
 check(_rv == (None, None),
       "vanished-newer-file: a file deleted between listing and reading is not a continuation, no crash (%r)" % (_rv,))
 
+# ---- perf (v0.10.8): lineage-journal + registry reads are memoized per file identity -------------
+print("== journal / registry memo ==")
+_real_open3 = open
+
+
+def _opens_under(prefix, fn):
+    """Run fn() with detect.open counting opens of files under prefix; returns {path: n}."""
+    seen = {}
+
+    def _o(f, *a, **k):
+        if str(f).startswith(prefix):
+            seen[str(f)] = seen.get(str(f), 0) + 1
+        return _real_open3(f, *a, **k)
+    detect.open = _o
+    try:
+        fn()
+    finally:
+        del detect.open
+    return seen
+
+
+_jr = tempfile.mkdtemp()
+_jf = os.path.join(_jr, "rootsid.jsonl")
+with open(_jf, "w") as fh:
+    fh.write(json.dumps({"kind": "wall", "sid": "srcsid", "tk": "tk-1"}) + "\n")
+detect._JOURNAL_CACHE.clear()
+_seen = _opens_under(_jr, lambda: (detect._wall_events(_jr, "srcsid"), detect._wall_events(_jr, "srcsid")))
+check(_seen == {_jf: 1}, "journal-read-once-per-identity: two _wall_events calls open the journal once (%r)" % (_seen,))
+
+with open(_jf, "a") as fh:
+    fh.write(json.dumps({"kind": "wall", "sid": "srcsid", "tk": "tk-2"}) + "\n")
+check(len(detect._wall_events(_jr, "srcsid")) == 2,
+      "journal-append-reread: an appended journal event is seen by the next read")
+_evs = detect._read_lineage_journal(_jr, "rootsid"); _evs.append({"kind": "junk"})
+check(len(detect._read_lineage_journal(_jr, "rootsid")) == 2,
+      "journal-returns-fresh-list: appending to a returned list does not poison the cache")
+
+_rg = tempfile.mkdtemp()
+with open(os.path.join(_rg, "a.json"), "w") as fh:
+    json.dump({"pid": 0, "sessionId": "other"}, fh)
+with open(os.path.join(_rg, "b.json"), "w") as fh:
+    json.dump({"pid": 0, "sessionId": "other2"}, fh)
+detect._REGISTRY_CACHE.clear()
+_seen = _opens_under(_rg, lambda: (detect.session_live("zzz", _rg), detect.session_live("zzz", _rg)))
+check(sorted(_seen.values()) == [1, 1] and len(_seen) == 2,
+      "registry-parsed-once: two session_live calls open each registry file once (%r)" % (sorted(_seen.values()),))
+
+_rg = tempfile.mkdtemp()
+_child = subprocess.Popen(["sleep", "60"])
+try:
+    with open(os.path.join(_rg, "c.json"), "w") as fh:
+        json.dump({"pid": _child.pid, "sessionId": "sid-dies", "startedAt": time.time() * 1000}, fh)
+    detect._REGISTRY_CACHE.clear()
+    _alive = detect.session_live("sid-dies", _rg)
+    _child.kill(); _child.wait()
+    _dead = detect.session_live("sid-dies", _rg)
+finally:
+    if _child.poll() is None:
+        _child.kill(); _child.wait()
+check(_alive is True and _dead is False,
+      "registry-liveness-not-cached: a pid that dies between calls is not served from the cache (%r -> %r)" % (_alive, _dead))
+
 print("\n%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)

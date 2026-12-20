@@ -222,6 +222,27 @@ def _ps_start_matches(pid, started_at_ms):
     return abs(started_at_ms - started_ms) <= START_MATCH_TOLERANCE_MS
 
 
+_REGISTRY_CACHE = {}
+
+
+def _load_registry_rec(path):
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _registry_records(d):
+    """[(path, parsed JSON)] for every readable *.json in d. The directory listing is live on every call
+    (a new entry is seen at once); only the per-file parse is memoized by file identity. Liveness
+    (pid alive, ps start) is NOT cached: callers check it on each call."""
+    out = []
+    for path in glob.glob(os.path.join(d, "*.json")):
+        try:
+            out.append((path, _memo(_REGISTRY_CACHE, path, _load_registry_rec)))
+        except Exception:
+            continue
+    return out
+
+
 def session_live(session_id, registry_dir=None):
     """True when a registry entry for session_id names a process that is running AND whose
     start time matches the recorded one — a recycled pid is a DIFFERENT process wearing the
@@ -240,15 +261,10 @@ def session_live(session_id, registry_dir=None):
                 _registry_warned["done"] = True
             return False
     try:
-        entries = glob.glob(os.path.join(d, "*.json"))
+        entries = _registry_records(d)
     except Exception:
         return False
-    for path in entries:
-        try:
-            with open(path, encoding="utf-8") as fh:
-                rec = json.load(fh)
-        except Exception:
-            continue
+    for path, rec in entries:
         if rec.get("sessionId") != session_id:
             continue
         try:
@@ -931,9 +947,10 @@ def _lineage_journal_root():
     return d, ""
 
 
-def _read_lineage_journal(root, root_sid):
-    """Read a lineage journal for root_sid. Returns list of parsed JSON lines, or [] on error/absent."""
-    path = os.path.join(root, "%s.jsonl" % root_sid)
+_JOURNAL_CACHE = {}
+
+
+def _parse_journal(path):
     out = []
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
@@ -950,6 +967,14 @@ def _read_lineage_journal(root, root_sid):
     except Exception:
         pass
     return out
+
+
+def _read_lineage_journal(root, root_sid):
+    """Read a lineage journal for root_sid. Returns list of parsed JSON lines, or [] on error/absent.
+    Parsed once per file identity (an appended event changes the size and is re-read); callers get a
+    fresh list over the shared event dicts, which no caller mutates."""
+    path = os.path.join(root, "%s.jsonl" % root_sid)
+    return list(_memo(_JOURNAL_CACHE, path, _parse_journal))
 
 
 def _find_takeover_successor(root, source_sid):
@@ -1401,15 +1426,10 @@ def _registry_live_started_at(session_id, registry_dir=None):
         if err:
             return None
     try:
-        entries = glob.glob(os.path.join(d, "*.json"))
+        entries = _registry_records(d)
     except Exception:
         return None
-    for path in entries:
-        try:
-            with open(path, encoding="utf-8") as fh:
-                rec = json.load(fh)
-        except Exception:
-            continue
+    for path, rec in entries:
         if rec.get("sessionId") != session_id:
             continue
         try:
