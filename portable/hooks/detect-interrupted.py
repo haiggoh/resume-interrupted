@@ -1800,7 +1800,7 @@ def _last_uuid(path):
     found by scanning from the end so a long transcript is not fully parsed."""
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
-            lines = fh.read().splitlines()
+            lines = fh.read().split("\n")   # NOT splitlines(): it also splits U+2028/2029/0085, which `for line in fh` does not
     except Exception:
         return None
     for line in reversed(lines):

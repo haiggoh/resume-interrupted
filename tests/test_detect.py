@@ -4031,5 +4031,24 @@ with open(os.path.join(_rg, "me.json"), "w") as fh:
 check(detect.session_live("sid-live-g", _rg) is True,
       "registry-corrupt-file-skipped: an unparseable registry file is skipped, the live entry still answers")
 
+# ---- review finding (source session 22931645): _last_uuid must split lines exactly like `for line in fh` ----
+print("== last-uuid line splitting ==")
+_lu1, _lu2 = "aaaaaaaa-aaaa-4aaa-8aaa-000000000001", "bbbbbbbb-bbbb-4bbb-8bbb-000000000002"
+_dd = tempfile.mkdtemp()
+_old = os.path.join(_dd, "old-u2028.jsonl")
+with open(_old, "w", encoding="utf-8") as _fh:   # JS JSON.stringify writes U+2028 raw: ensure_ascii=False does too
+    _fh.write(json.dumps(dict(U("first"), uuid=_lu1), ensure_ascii=False) + "\n")
+    _fh.write(json.dumps(dict(A("line one\u2028line two"), uuid=_lu2), ensure_ascii=False) + "\n")
+os.utime(_old, (time.time() - 500, time.time() - 500))
+_new = os.path.join(_dd, "fork-u2028.jsonl")
+with open(_new, "w", encoding="utf-8") as _fh:
+    _fh.write(json.dumps(dict(A("picked it up"), uuid=str(_uuidmod.uuid4()), parentUuid=_lu2)) + "\n")
+os.utime(_new, (time.time() - 50, time.time() - 50))
+check(detect._last_uuid(_old) == _lu2,
+      "last-uuid-u2028: a raw U+2028 inside the last record's text does not split the line (%r)" % (detect._last_uuid(_old),))
+clear_reg()
+check(detect.picked_up_by(_old, _dd, REG) == ("fork-u2028", "continued"),
+      "last-uuid-u2028-continuation: the continuation holding the LAST uuid is found (%r)" % (detect.picked_up_by(_old, _dd, REG),))
+
 print("\n%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)
