@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.10.8] — 2026-12-21 — startup latency: memoized transcript reads (hook 11.6 s to ~5.5 s on the 198 MB corpus)
+
+- Perf: the SessionStart detector re-read and re-parsed whole transcripts once per candidate
+  session (measured 75.5 s in one startup, 3.3 GB read for a 198 MB project). Reads are now
+  memoized per file identity `(path, mtime_ns, size)`: `classify()` (returns a private copy),
+  the lineage journals, and the live-session registry files (the directory listing and the pid /
+  start-time liveness checks stay live on every call). The continuation lookup builds one
+  uuid-token set per newer transcript instead of re-reading each one per candidate, and finds the
+  last uuid by scanning from the end. On the frozen 198 MB snapshot: output byte-identical in
+  every A/B pair, reads 3.3 GB -> 0.7 GB (0.21x), file opens 0.17x, peak RSS 789 -> 424 MB,
+  wall 11.6 s -> ~5.5 s on a quiet machine (noisy under load; the read volume is the stable
+  metric).
+- Behaviour change: a trailing non-object JSON line (for example `[1, 2]`) in a transcript used to
+  crash the continuation lookup (`rec.get` on a list), so the hook printed nothing. It is now
+  skipped like any other unparseable line.
+- Fix (found in review before release): the last-uuid scan splits lines on `\n` only, exactly like
+  the loop it replaced. `splitlines()` would also have split on a raw U+2028 / U+2029 / U+0085
+  inside a record (JSON allows them unescaped), skipping that record and picking an earlier uuid.
+- Tests: +21 checks (memo key parts, vanished file, whole-file tokens, non-object lines, corrupt
+  registry, U+2028), each mutation-checked RED; out-of-family review by a free model.
+
 ## [0.10.7] — 2026-12-18 — prune-temp: quarantine-then-purge corpus cleanup
 
 - New CLI: `interrupted prune-temp` — the throwaway-corpus cleanup. Dry run by
