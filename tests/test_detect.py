@@ -3053,6 +3053,12 @@ try:
           % (elapsed, picks["n"]))
 
     # --- T7b-newest-first: first survivor is the newest, ONE picked_up_by call (early exit)
+    # The semantic T7b tests pass budget_s=60 explicitly: the scan reads the budget from the
+    # MODULE CONSTANT frozen at import (FOREIGN_GAP_BUDGET_S, line ~1596), so a runtime env
+    # change is a no-op, and under heavy load the 2 s default can expire mid-classify and
+    # return None fail-open (observed 2026-12-18 at load 47.8 — waypoint
+    # resume-interrupted-t7b-suite). The budget behaviour itself stays covered by
+    # T7b-budget/zero/env, which pin their own values.
     proot = tempfile.mkdtemp()
     os.environ["RESUME_INTERRUPTED_PROJECTS_ROOT"] = proot
     d1 = os.path.join(proot, "-aaa-1")
@@ -3069,7 +3075,7 @@ try:
         return real_picked(*a, **k)
     detect.__dict__["picked_up_by"] = _counting_picked
     try:
-        r = _t7b_call(proot + "/-Users-x-cur")
+        r = _t7b_call(proot + "/-Users-x-cur", budget_s=60)
     finally:
         detect.__dict__["picked_up_by"] = real_picked
     check(r is not None and os.path.basename(r[0]) == "new-0.jsonl" and calls["n"] == 1,
@@ -3089,7 +3095,7 @@ try:
     _t7b_file(dab, "tie-ab.jsonl", KILL_TS, mt_tie)
     _t7b_file(da, "tie-b.jsonl", KILL_TS, mt_tie)
     _t7b_file(da, "tie-a.jsonl", KILL_TS, mt_tie)
-    r = _t7b_call(proot + "/-Users-x-cur")
+    r = _t7b_call(proot + "/-Users-x-cur", budget_s=60)
     check(r is not None and os.path.basename(r[1]) == "-a"
           and os.path.basename(r[0]) == "tie-a.jsonl",
           "T7b-tie: equal mtime -> smallest project dir (-a) AND smallest path in it (got %s / %s)"
@@ -3146,7 +3152,7 @@ try:
     _t7b_file(dtv, "temp-var.jsonl", KILL_TS, now_t - 20)
     _t7b_file(dtp, "temp-ptmp.jsonl", KILL_TS, now_t - 30)
     _t7b_file(dn, "norm-old.jsonl", KILL_TS, now_t - 3600)
-    r = _t7b_call(proot + "/-Users-x-cur")
+    r = _t7b_call(proot + "/-Users-x-cur", budget_s=60)
     check(r is not None and os.path.basename(r[1]) == "-Users-x-norm",
           "T7b-tmpskip: temp-prefix dirs skipped, normal dir's older session wins (got %s)"
           % (os.path.basename(r[1]) if r is not None else "None"))
@@ -3155,7 +3161,7 @@ try:
     dt3 = os.path.join(proot2, "-tmp-only")
     os.makedirs(dt3)
     _t7b_file(dt3, "temp-only.jsonl", KILL_TS, int(time.time()))
-    r2 = _t7b_call(proot2 + "/-Users-x-cur")
+    r2 = _t7b_call(proot2 + "/-Users-x-cur", budget_s=60)
     check(r2 is None, "T7b-tmpskip: only temp dirs present -> None (got %s)"
           % ("a session" if r2 is not None else "None"))
 
@@ -3179,7 +3185,7 @@ try:
     real_max = detect.FOREIGN_GAP_SCAN_MAX_FILES
     detect.__dict__["FOREIGN_GAP_SCAN_MAX_FILES"] = 3
     try:
-        r = _t7b_call(proot + "/-Users-x-cur")
+        r = _t7b_call(proot + "/-Users-x-cur", budget_s=60)
     finally:
         detect.__dict__["FOREIGN_GAP_SCAN_MAX_FILES"] = real_max
     check(r is not None and os.path.basename(r[0]) == "late-newest.jsonl",
@@ -3205,7 +3211,7 @@ try:
     detect.__dict__["classify"] = _vanish_classify
     try:
         try:
-            r = _t7b_call(proot + "/-Users-x-cur")
+            r = _t7b_call(proot + "/-Users-x-cur", budget_s=60)
         except Exception:
             r = None
     finally:
