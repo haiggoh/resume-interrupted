@@ -534,7 +534,11 @@ check("NOT in force" in ctx and "do not warn" in ctx,
       "additionalContext tells the model not to carry or warn from the expired limit")
 check("UTC" in ctx, "context names the times in UTC explicitly")
 
-d = proj_with([("k.jsonl", WORK, time.time() - 60)])   # killed a minute ago -> same period
+# Killed a minute ago, clamped into the current reset period: a bare now-60s straddles the
+# boundary when the suite runs in the minute after it (00:10-00:11 UTC) and fails there.
+_fresh_kill = max(time.time() - 60,
+                  detect._reset_period_start(_dt.datetime.now(UTC)).timestamp() + 1)
+d = proj_with([("k.jsonl", WORK, _fresh_kill)])
 out = run([], stdin=json.dumps({"transcript_path": os.path.join(d, "NEW.jsonl"), "session_id": "NEW", "source": "startup"}))
 o = json.loads(out)
 banner, ctx = o.get("systemMessage", ""), o.get("hookSpecificOutput", {}).get("additionalContext", "")
